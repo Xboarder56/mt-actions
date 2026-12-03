@@ -336,6 +336,10 @@ static void test_cross_task_lock(void) {
 
 static int count_cb_n;
 static void count_cb(mta_driver_instance_t* i, void* arg) { count_cb_n++; }
+// The instance list lock is recursive: a walk may dispatch to instances again on the same task.
+static void nested_dispatch_cb(mta_driver_instance_t* i, void* arg) {
+    count_cb_n += mta_driver_instance_dispatch_all("speed_change", 0);
+}
 
 static void test_driver_instances(const char* lovense_path) {
     printf("driver instances (Lovense plugin)\n");
@@ -397,6 +401,10 @@ static void test_driver_instances(const char* lovense_path) {
     uint16_t pool = p->strings.count;
     for (int i = 0; i < 200; i++) mta_driver_instance_dispatch(inst, "speed_change", i, NULL);
     CHECK(p->strings.count == pool, "string pool stable (%u -> %u)", pool, p->strings.count);
+
+    count_cb_n = 0;
+    mta_driver_instance_foreach(nested_dispatch_cb, NULL);
+    CHECK(count_cb_n == 1, "dispatch_all nested in foreach (%d)", count_cb_n);
 
     mta_driver_instance_remove(inst);
     count_cb_n = 0;

@@ -35,6 +35,24 @@ static inline BaseType_t xSemaphoreGive(SemaphoreHandle_t s) {
     pthread_mutex_unlock(&s->m);
     return pdTRUE;
 }
+static inline SemaphoreHandle_t xSemaphoreCreateRecursiveMutex(void) {
+    SemaphoreHandle_t s = calloc(1, sizeof(*s));
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&s->m, &a);
+    pthread_mutexattr_destroy(&a);
+    return s;
+}
+static inline BaseType_t xSemaphoreTakeRecursive(SemaphoreHandle_t s, TickType_t t) {
+    (void)t;
+    pthread_mutex_lock(&s->m);
+    return pdTRUE;
+}
+static inline BaseType_t xSemaphoreGiveRecursive(SemaphoreHandle_t s) {
+    pthread_mutex_unlock(&s->m);
+    return pdTRUE;
+}
 static inline TaskHandle_t xSemaphoreGetMutexHolder(SemaphoreHandle_t s) {
     return s->held ? (TaskHandle_t)s->owner : NULL;
 }

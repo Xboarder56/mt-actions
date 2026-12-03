@@ -134,6 +134,9 @@ void mta_free_action(mta_action_t* action) {
 }
 
 void mta_init_builtins(void) {
+    // Runs once at startup, before any task can dispatch to driver instances.
+    mta_driver_init_lock();
+
     mta_register_system_function("eq", mta_builtin_eq, NULL);
     mta_register_system_function("neq", mta_builtin_neq, NULL);
     mta_register_system_function("gt", mta_builtin_gt, NULL);

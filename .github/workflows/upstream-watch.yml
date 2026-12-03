@@ -1,0 +1,36 @@
+name: Upstream watch
+
+# Polls MausTec's repositories and npm for changes this reconstruction has to follow (new
+# mt-runtimes / core API / firmware release / firmware lib/mt-actions bump / eom-plugins head) and
+# keeps one issue per drift. Bumping the matching pin in this repo closes the issue on the next run.
+# See .github/scripts/upstream_watch.py.
+#
+# Scheduled runs use the workflow file on the default branch, and GitHub disables scheduled
+# workflows in public repositories after 60 days without repository activity (re-enable it from
+# the Actions tab).
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: upstream-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Compare upstream against pinned versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/upstream_watch.py --issues

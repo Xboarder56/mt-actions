@@ -6,6 +6,15 @@ be run standalone:
 
     python3 gen_plugin_api.py --project-dir <firmware> [--out plugin-api.json] [--version X]
 
+With --core it instead describes mt-actions' own built-in functions (product "core", as published
+in mt-runtimes under api/core/<version>.json):
+
+    python3 gen_plugin_api.py --core [--lib-dir <mt-actions>] [--out core.json] [--version X]
+
+Core functions are discovered from the registration calls in src/*.c (mta_init_builtins), in
+registration order; their doc comments may live in any src/*.c file. The version defaults to
+MTA_VERSION in include/mt_actions.h.
+
 Configuration is read from the project's mtota.json:
 
     "plugin-api": {
@@ -25,9 +34,14 @@ documented by a preceding doc comment:
      * @plugin name          (or @event name)
      * @module module
      * @arg name:type[?] description
+     * @variadic
      * @returns type description
      * @payload name:type description
      */
+
+Description text must come before the first tag: a line that follows a tag continues that tag's
+value (this matches the upstream generator, whose core 1.3.0 descriptor shows prose written after
+@module / @returns folded into those fields).
 
 Outputs <out> (JSON, 2-space indent) and <out without .json>.sha256 (hex digest of the file).
 """
@@ -41,7 +55,7 @@ import subprocess
 import sys
 
 SCHEMA_URL = "https://schemas.maus-tec.com/plugin-api/v1.3.0/plugin-api.json"
-KNOWN_TAGS = ("plugin", "event", "module", "arg", "returns", "payload")
+KNOWN_TAGS = ("plugin", "event", "module", "arg", "variadic", "returns", "payload")
 
 FUNC_RE = re.compile(
     r'mta_register_system_function\s*\(\s*"([^"]+)"\s*,\s*\w+\s*,\s*(NULL|"[^"]*"|\w+)\s*\)'
@@ -119,7 +133,13 @@ def parse_doc(body):
         m = re.match(r"^@(\w+)\s*(.*)$", line)
         if m and m.group(1) in KNOWN_TAGS:
             tags.append((m.group(1), m.group(2).strip()))
-        elif line:
+        elif not line:
+            continue
+        elif tags:
+            # Continuation of the previous tag's value.
+            tag, value = tags[-1]
+            tags[-1] = (tag, (value + " " + line).strip())
+        else:
             desc_parts.append(line)
 
     return " ".join(desc_parts), tags
@@ -172,6 +192,8 @@ def build_function(name, permission, doc):
         args.append(arg)
     if args:
         entry["args"] = args
+    if any(t == "variadic" for (t, _) in tags):
+        entry["variadic"] = True
 
     for t, v in tags:
         if t != "returns":
@@ -227,6 +249,26 @@ def scan_functions(actions_dir):
             source = f.read()
         defines = extract_defines(source)
         docs = collect_docs(source, "plugin")
+        for name, perm_raw in FUNC_RE.findall(source):
+            if name not in docs:
+                warn("function '%s' (%s) has no @plugin doc comment" % (name, fname))
+            entries.append(build_function(name, resolve_permission(perm_raw, defines), docs.get(name)))
+    return entries
+
+
+def scan_core_functions(src_dir):
+    """Built-ins: registrations and doc comments from every src/*.c, in registration order."""
+    sources = []
+    for fname in sorted(os.listdir(src_dir)):
+        if fname.endswith(".c"):
+            with open(os.path.join(src_dir, fname), "r") as f:
+                sources.append((fname, f.read()))
+    docs = {}
+    for _, source in sources:
+        docs.update(collect_docs(source, "plugin"))
+    entries = []
+    for fname, source in sources:
+        defines = extract_defines(source)
         for name, perm_raw in FUNC_RE.findall(source):
             if name not in docs:
                 warn("function '%s' (%s) has no @plugin doc comment" % (name, fname))
@@ -295,6 +337,22 @@ def generate(project_dir, output_path, version=None):
     if cfg["sku"]:
         payload["sku"] = cfg["sku"]
 
+    write_descriptor(payload, output_path)
+
+    log("Wrote %s (%d functions, %d events, version %s)" % (
+        output_path, len(functions), len(events), payload["version"]))
+    return payload
+
+
+def mta_version(lib_dir):
+    with open(os.path.join(lib_dir, "include", "mt_actions.h"), "r") as f:
+        m = re.search(r'#define\s+MTA_VERSION\s+"([^"]+)"', f.read())
+    if not m:
+        raise SystemExit("MTA_VERSION not found in include/mt_actions.h")
+    return m.group(1)
+
+
+def write_descriptor(payload, output_path):
     text = json.dumps(payload, indent=2) + "\n"
 
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
@@ -305,8 +363,19 @@ def generate(project_dir, output_path, version=None):
     with open(sha_path, "w") as f:
         f.write(hashlib.sha256(text.encode("utf-8")).hexdigest() + "\n")
 
-    log("Wrote %s (%d functions, %d events, version %s)" % (
-        output_path, len(functions), len(events), payload["version"]))
+
+def generate_core(lib_dir, output_path, version=None):
+    functions = scan_core_functions(os.path.join(lib_dir, "src"))
+    payload = {
+        "$schema": SCHEMA_URL,
+        "product": "core",
+        "version": version or mta_version(lib_dir),
+        "functions": functions,
+        "events": [],
+    }
+    write_descriptor(payload, output_path)
+    log("Wrote %s (%d core functions, version %s)" % (
+        output_path, len(functions), payload["version"]))
     return payload
 
 
@@ -325,5 +394,12 @@ except NameError:
         parser.add_argument("--project-dir", default=".")
         parser.add_argument("--out", default="plugin-api.json")
         parser.add_argument("--version", default=None)
+        parser.add_argument("--core", action="store_true",
+                            help="describe mt-actions' built-in functions instead of a firmware")
+        parser.add_argument("--lib-dir", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."),
+                            help="mt-actions checkout (with --core)")
         a = parser.parse_args()
-        generate(a.project_dir, a.out, a.version)
+        if a.core:
+            generate_core(a.lib_dir, a.out, a.version)
+        else:
+            generate(a.project_dir, a.out, a.version)

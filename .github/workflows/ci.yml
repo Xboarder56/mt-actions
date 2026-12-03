@@ -7,8 +7,8 @@ on:
 
 env:
   CJSON_REF: v1.7.15            # same cJSON as ESP-IDF 4.4.6's json component
-  MT_RUNTIMES_VERSION: 1.0.0    # official runtime used as the behavioral reference
-  EOM_PLUGINS_REF: 18b0523      # reference plugins (MausTec/eom-plugins)
+  MT_RUNTIMES_VERSION: 1.0.1    # official runtime used as the behavioral reference
+  EOM_PLUGINS_REF: 18b0523      # reference plugins (MausTec/eom-plugins); later heads dropped most built plugin.json files
   FIRMWARE_REF: v2.1.0-rc.1     # firmware release this runtime reconstructs
 
 jobs:
@@ -67,6 +67,12 @@ jobs:
           python3 test/difftest.py --mta-host test/build/mta_host --runtimes /tmp/mtr/package \
             --work /tmp/diff-edge /tmp/diff-edge/*.json
 
+      - name: Core API descriptor matches the published one
+        run: |
+          version=$(sed -n 's/^#define MTA_VERSION "\(.*\)"/\1/p' include/mt_actions.h)
+          python3 scripts/gen_plugin_api.py --core --out /tmp/core-api.json
+          diff "/tmp/mtr/package/api/core/$version.json" /tmp/core-api.json
+
       - name: Upload traces on failure
         if: failure()
         uses: actions/upload-artifact@v7
@@ -113,7 +119,7 @@ jobs:
       - name: Verify plugin API descriptor matches the published one
         run: |
           mkdir -p /tmp/mtr
-          npm pack --pack-destination /tmp/mtr "@maustec/mt-runtimes@1.0.0"
+          npm pack --pack-destination /tmp/mtr "@maustec/mt-runtimes@$MT_RUNTIMES_VERSION"
           tar xzf /tmp/mtr/maustec-mt-runtimes-*.tgz -C /tmp/mtr
           diff /tmp/mtr/package/api/edge-o-matic/eom3k/2.1.0-rc.1.json firmware/.pio/build/eom3k/plugin-api.json
 

@@ -1,6 +1,6 @@
 {
   "name": "mt-actions",
-  "version": "1.3.2",
+  "version": "1.3.3",
   "description": "Action definition library for loading plugins within the Maus-Tec / Maus-Bus device ecosystem.",
   "keywords": "",
   "repository": {

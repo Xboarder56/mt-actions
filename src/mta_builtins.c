@@ -24,11 +24,58 @@
         return !result;                                                                          \
     }
 
+/**
+ * Tests whether a and b are equal. Called by the `==` operator.
+ *
+ * @plugin eq
+ * @module compare
+ * @arg a:number Left operand
+ * @arg b:number Right operand
+ * @returns int 1 if a == b else 0 (in $_); C return 0 selects the `then` branch
+ */
 COMPARE_BUILTIN(mta_builtin_eq, "eq", ==)
+
+/**
+ * Tests whether a and b are unequal. Called by the `!=` operator.
+ *
+ * @plugin neq
+ * @module compare
+ * @arg a:number Left operand
+ * @arg b:number Right operand
+ * @returns int 1 if a != b else 0 (in $_); C return 0 selects the `then` branch
+ */
 COMPARE_BUILTIN(mta_builtin_neq, "neq", !=)
+
+/**
+ * Tests whether a is greater than b. Called by the `>` operator.
+ *
+ * @plugin gt
+ * @module compare
+ */
 COMPARE_BUILTIN(mta_builtin_gt, "gt", >)
+
+/**
+ * Tests whether a is less than b. Called by the `<` operator.
+ *
+ * @plugin lt
+ * @module compare
+ */
 COMPARE_BUILTIN(mta_builtin_lt, "lt", <)
+
+/**
+ * Tests whether a is greater than or equal to b. Called by the `>=` operator.
+ *
+ * @plugin gte
+ * @module compare
+ */
 COMPARE_BUILTIN(mta_builtin_gte, "gte", >=)
+
+/**
+ * Tests whether a is less than or equal to b. Called by the `<=` operator.
+ *
+ * @plugin lte
+ * @module compare
+ */
 COMPARE_BUILTIN(mta_builtin_lte, "lte", <=)
 
 #define ARITH_BUILTIN(fn_name, str_name, op)                                                     \
@@ -43,10 +90,40 @@ COMPARE_BUILTIN(mta_builtin_lte, "lte", <=)
         return mta_return_float(plugin, scope, v[0].val.f op v[1].val.f);                        \
     }
 
+/**
+ * Adds a and b. Called by the `+` operator.
+ *
+ * @plugin add
+ * @module math
+ * @arg a:number First addend
+ * @arg b:number Second addend
+ * @returns float Sum (in $_)
+ */
 ARITH_BUILTIN(mta_builtin_add, "add", +)
+
+/**
+ * Subtracts b from a. Called by the `-` operator.
+ *
+ * @plugin sub
+ * @module math
+ */
 ARITH_BUILTIN(mta_builtin_sub, "sub", -)
+
+/**
+ * Multiplies a by b. Called by the `*` operator.
+ *
+ * @plugin mul
+ * @module math
+ */
 ARITH_BUILTIN(mta_builtin_mul, "mul", *)
 
+/**
+ * Returns the quotient of a divided by b. Raises a runtime error if b is zero. Called by the `/`
+ * operator.
+ *
+ * @plugin div
+ * @module math
+ */
 int mta_builtin_div(mta_plugin_t* plugin, mta_scope_t* scope, mta_arg_t* args, uint8_t arg_count) {
     static const mta_arg_spec_t specs[] = {
         { "a", MTA_KIND_NUMBER },
@@ -64,6 +141,12 @@ int mta_builtin_div(mta_plugin_t* plugin, mta_scope_t* scope, mta_arg_t* args, u
     return mta_return_float(plugin, scope, v[0].val.f / v[1].val.f);
 }
 
+/**
+ * Returns the remainder of a divided by b. Called by the `%` operator.
+ *
+ * @plugin mod
+ * @module math
+ */
 int mta_builtin_mod(mta_plugin_t* plugin, mta_scope_t* scope, mta_arg_t* args, uint8_t arg_count) {
     static const mta_arg_spec_t specs[] = {
         { "a", MTA_KIND_INT },
@@ -81,6 +164,14 @@ int mta_builtin_mod(mta_plugin_t* plugin, mta_scope_t* scope, mta_arg_t* args, u
     return mta_return_int(plugin, scope, v[0].val.i % v[1].val.i);
 }
 
+/**
+ * Rounds value to the nearest integer. Halfway values are rounded away from zero.
+ *
+ * @plugin round
+ * @module math
+ * @arg value:number Value to round
+ * @returns int Nearest integer (in $_)
+ */
 int mta_builtin_round(
     mta_plugin_t* plugin, mta_scope_t* scope, mta_arg_t* args, uint8_t arg_count
 ) {
@@ -96,6 +187,14 @@ int mta_builtin_round(
     return mta_return_int(plugin, scope, (int32_t)(f + (f < 0.0f ? -0.5f : 0.5f)));
 }
 
+/**
+ * Increments the value of a variable by 1.
+ *
+ * @plugin inc
+ * @module math
+ * @arg var:varname Variable to increment (must already exist)
+ * @returns int Final value (in $_); always increments by 1
+ */
 int mta_builtin_inc(mta_plugin_t* plugin, mta_scope_t* scope, mta_arg_t* args, uint8_t arg_count) {
     static const mta_arg_spec_t specs[] = {
         { "var", MTA_KIND_VAR },
@@ -111,6 +210,14 @@ int mta_builtin_inc(mta_plugin_t* plugin, mta_scope_t* scope, mta_arg_t* args, u
     return mta_return_int(plugin, scope, value);
 }
 
+/**
+ * Decrements the value of a variable by 1.
+ *
+ * @plugin dec
+ * @module math
+ * @arg var:varname Variable to decrement (must already exist)
+ * @returns int Final value (in $_); always decrements by 1
+ */
 int mta_builtin_dec(mta_plugin_t* plugin, mta_scope_t* scope, mta_arg_t* args, uint8_t arg_count) {
     static const mta_arg_spec_t specs[] = {
         { "var", MTA_KIND_VAR },
@@ -126,9 +233,22 @@ int mta_builtin_dec(mta_plugin_t* plugin, mta_scope_t* scope, mta_arg_t* args, u
     return mta_return_int(plugin, scope, value);
 }
 
+// The published descriptor's returns.type for set is "The": upstream's comment starts
+// @returns with prose, and the generator takes the first word as the type. Kept as-is so
+// the generated core descriptor matches the published one byte for byte.
+//
+// set($dest, value) also propagates plugin globals to enclosing scopes.
 /**
- * set(value)        -> returns value
- * set($dest, value) -> assigns (and propagates plugin globals to enclosing scopes)
+ * Assigns a value to a variable. With one argument, writes the value to the accumulator (`$_`).
+ * With two arguments, assigns the value to the destination variable.
+ *
+ * @plugin set
+ * @module control
+ * @arg dest:varname Destination variable (must already exist — declared in vars block). Omit to
+ * write the value to the accumulator (`$_`); useful as a pipe-head primitive for lifting a simple
+ * value into `$_`.
+ * @arg value:any Value to assign (literals or variable references are resolved)
+ * @returns The assigned value when called in single-arg form; void otherwise.
  */
 int mta_builtin_set(mta_plugin_t* plugin, mta_scope_t* scope, mta_arg_t* args, uint8_t arg_count) {
     if (arg_count == 1) {
@@ -173,6 +293,16 @@ int mta_builtin_set(mta_plugin_t* plugin, mta_scope_t* scope, mta_arg_t* args, u
     return mta_return_void(plugin, scope);
 }
 
+/**
+ * Compares two strings lexicographically. Returns a negative value, zero, or a positive value if a
+ * is less than, equal to, or greater than b, respectively.
+ *
+ * @plugin strcmp
+ * @module string
+ * @arg a:string First string
+ * @arg b:string Second string
+ * @returns int strcmp result (in $_)
+ */
 int mta_builtin_strcmp(
     mta_plugin_t* plugin, mta_scope_t* scope, mta_arg_t* args, uint8_t arg_count
 ) {
@@ -188,6 +318,14 @@ int mta_builtin_strcmp(
     return mta_return_int(plugin, scope, strcmp(v[0].val.s, v[1].val.s));
 }
 
+/**
+ * Returns the byte length of a string.
+ *
+ * @plugin strlen
+ * @module string
+ * @arg str:string Input string
+ * @returns int Byte length (in $_)
+ */
 int mta_builtin_strlen(
     mta_plugin_t* plugin, mta_scope_t* scope, mta_arg_t* args, uint8_t arg_count
 ) {
@@ -202,6 +340,16 @@ int mta_builtin_strlen(
     return mta_return_int(plugin, scope, (int32_t)strlen(v[0].val.s));
 }
 
+/**
+ * Returns the character at the specified zero-based index. Raises a runtime error if the index is
+ * out of bounds.
+ *
+ * @plugin charat
+ * @module string
+ * @arg str:string Input string
+ * @arg index:int Zero-based index
+ * @returns string Single-character string (in $_); out-of-bounds raises
+ */
 int mta_builtin_charat(
     mta_plugin_t* plugin, mta_scope_t* scope, mta_arg_t* args, uint8_t arg_count
 ) {
@@ -231,6 +379,15 @@ int mta_builtin_charat(
     return mta_return_string(plugin, scope, buf);
 }
 
+/**
+ * Returns a single-character string for the given character code. Codes outside the range 0-255 are
+ * replaced with '?'.
+ *
+ * @plugin chr
+ * @module string
+ * @arg code:int Character code 0-255
+ * @returns string Single-character string (in $_)
+ */
 int mta_builtin_chr(mta_plugin_t* plugin, mta_scope_t* scope, mta_arg_t* args, uint8_t arg_count) {
     static const mta_arg_spec_t specs[] = {
         { "code", MTA_KIND_INT },
@@ -244,6 +401,15 @@ int mta_builtin_chr(mta_plugin_t* plugin, mta_scope_t* scope, mta_arg_t* args, u
     return mta_return_string(plugin, scope, buf);
 }
 
+/**
+ * Converts a value to its string representation. Supports strings, integers, and floating-point
+ * values.
+ *
+ * @plugin to_string
+ * @module string
+ * @arg value:any Value to stringify
+ * @returns string Decimal representation (in $_)
+ */
 int mta_builtin_toString(
     mta_plugin_t* plugin, mta_scope_t* scope, mta_arg_t* args, uint8_t arg_count
 ) {
@@ -279,6 +445,15 @@ int mta_builtin_toString(
     }
 }
 
+/**
+ * Concatenates multiple strings into one. The result is capped at 255 bytes.
+ *
+ * @plugin concat
+ * @module string
+ * @arg parts:string? Values to concatenate
+ * @variadic
+ * @returns string Joined string, capped at 255 bytes (in $_)
+ */
 int mta_builtin_concat(
     mta_plugin_t* plugin, mta_scope_t* scope, mta_arg_t* args, uint8_t arg_count
 ) {
@@ -306,6 +481,16 @@ int mta_builtin_concat(
     return mta_return_string(plugin, scope, buf);
 }
 
+/**
+ * Returns the byte at the specified zero-based index. Raises a runtime error if the index is out of
+ * bounds.
+ *
+ * @plugin getbyte
+ * @module array
+ * @arg array:array Byte array (typically `$buf`)
+ * @arg index:int Zero-based byte offset
+ * @returns int Byte value 0-255 (in $_); out-of-bounds raises
+ */
 int mta_builtin_getbyte(
     mta_plugin_t* plugin, mta_scope_t* scope, mta_arg_t* args, uint8_t arg_count
 ) {
@@ -334,6 +519,17 @@ int mta_builtin_getbyte(
     return mta_return_int(plugin, scope, array->data[index]);
 }
 
+/**
+ * Sets the byte at the specified zero-based index. Raises a runtime error if the index is out of
+ * bounds.
+ *
+ * @plugin setbyte
+ * @module array
+ * @arg array:array Byte array
+ * @arg index:int Zero-based byte offset
+ * @arg value:int Byte value
+ * @returns void
+ */
 int mta_builtin_setbyte(
     mta_plugin_t* plugin, mta_scope_t* scope, mta_arg_t* args, uint8_t arg_count
 ) {
@@ -366,6 +562,14 @@ int mta_builtin_setbyte(
     return mta_return_void(plugin, scope);
 }
 
+/**
+ * Returns the value for the specified config key. Raises VAR_NOT_SET if the key is unset.
+ *
+ * @plugin get_config
+ * @module config
+ * @arg key:string Config key
+ * @returns any Config value (in $_); raises VAR_NOT_SET if key is unset
+ */
 int mta_builtin_getConfig(
     mta_plugin_t* plugin, mta_scope_t* scope, mta_arg_t* args, uint8_t arg_count
 ) {
@@ -393,6 +597,16 @@ int mta_builtin_getConfig(
     return mta_raise(plugin, MTA_RT_ERR_VAR_NOT_SET, "get_config: key '%s' not set", v[0].val.s);
 }
 
+/**
+ * Stores a value for the specified config key. Supports strings, integers, and floating-point
+ * values.
+ *
+ * @plugin set_config
+ * @module config
+ * @arg key:string Config key
+ * @arg value:any Value to store
+ * @returns void
+ */
 int mta_builtin_setConfig(
     mta_plugin_t* plugin, mta_scope_t* scope, mta_arg_t* args, uint8_t arg_count
 ) {

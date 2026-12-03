@@ -15,6 +15,23 @@ unbuildable. This is a reconstruction of the exact version pinned by firmware ta
 * the WASM build of the same runtime in [`@maustec/mt-runtimes@1.0.0`](https://www.npmjs.com/package/@maustec/mt-runtimes)
   (`wasm/mtp-core.core.wasm`, published the same day, with a function-name section).
 
+### v1.3.3
+
+On 2026-12-01 the firmware's `main` bumped the submodule to `b561bcb` ("Bump mt-actions to v1.3.3
+(nothing changed, just documentation)"), and `@maustec/mt-runtimes@1.0.1` shipped the matching
+runtime and core API descriptor. The evidence agrees with that commit message:
+
+* The compiled runtime is unchanged. `wasm/mtp-core.wasm` in 1.0.1 is byte-identical to 1.0.0
+  (sha256 `9dea924e…`, the fingerprint in upstream's "mtp-core runtime v1.3.3" PR). Only the jco
+  JS glue was regenerated.
+* The difference is the builtins' doc comments, which upstream's CI turns into
+  `api/core/1.3.3.json`. Every builtin gained a description, and the `module` fields of `div` and
+  `mod` no longer contain stray prose.
+
+v1.3.3 here adds those doc comments to `src/mta_builtins.c`. It also adds a `--core` mode to
+`scripts/gen_plugin_api.py` that generates the core descriptor, byte-identical to the published
+`api/core/1.3.3.json`. The compiled code is identical to v1.3.2.
+
 ## Status
 
 | Check | Result |
@@ -22,9 +39,10 @@ unbuildable. This is a reconstruction of the exact version pinned by firmware ta
 | Firmware `v2.1.0-rc.1` builds with this library | Yes |
 | Behavior vs official runtime, all 10 eom-plugins (20 scenarios) | Identical traces |
 | Behavior vs official runtime, edge-case suites (~230k trace lines) | Identical* |
-| Firmware-only paths (event lock / re-entrant queue, driver instances, permissions) | 59/59 host tests |
+| Firmware-only paths (event lock / re-entrant queue, driver instances, permissions) | 60/60 host tests |
 | Machine code vs official image (98 functions) | 45 identical, ~82% mean similarity |
 | Generated `plugin-api.json` vs published `api/edge-o-matic/eom3k/2.1.0-rc.1.json` | Byte-identical |
+| Generated core descriptor (`gen_plugin_api.py --core`) vs published `api/core/1.3.3.json` | Byte-identical |
 | On hardware (EOM3K, Lovense Hush via `drivers/lovense`, `features/hw-api-smoke-test`) | Working |
 
 \* float→int overflow (e.g. `round(3e9)`) is undefined in C and differs by platform (the WASM build
@@ -43,7 +61,8 @@ yields INT_MIN, the ESP32 saturates to INT_MAX), so it is excluded from the suit
 | `src/mta_exec.c` | Interpreter, variable resolution, errors, host dispatch, event invocation |
 | `src/mta_parse.c` | Plugin JSON loader, config schema, action and condition parsing |
 | `src/mta_pool.c`, `mta_scope.c`, `mta_hash.c`, `mta_value.c` | String pool, scopes, accessors, return helpers |
-| `scripts/gen_plugin_api.py` | PlatformIO post-build step that writes `plugin-api.json` and `.sha256` |
+| `scripts/gen_plugin_api.py` | PlatformIO post-build step that writes `plugin-api.json` and `.sha256`; `--core` describes the builtins |
+| `.github/scripts/upstream_watch.py` | Upstream change detector run by the *Upstream watch* workflow |
 | `test/` | Native test host, firmware-path tests, differential tests against the official runtime |
 
 File names and function order follow the original: the WASM build preserves source order, and
@@ -77,8 +96,9 @@ git submodule update --init --recursive --remote lib/mt-actions
 git submodule update --init --recursive        # the other submodules are still upstream
 ```
 
-(To pin a release instead of tracking `main`, run `git -C lib/mt-actions checkout v1.3.2` and
-commit the submodule change in your firmware fork.)
+(To pin a release instead of tracking `main`, run `git -C lib/mt-actions checkout v1.3.3` and
+commit the submodule change in your firmware fork. `v1.3.2` is what the `v2.1.0-rc.1` tag itself
+pins. It compiles to the same code.)
 
 ### 3. Build
 
@@ -139,8 +159,8 @@ return detection; `to` captures). If `CJSON_DIR` is omitted, the Makefile uses
 Needs Node 20+, the official runtime package and the reference plugins:
 
 ```sh
-mkdir -p /tmp/mtr && npm pack --pack-destination /tmp/mtr @maustec/mt-runtimes@1.0.0
-tar xzf /tmp/mtr/maustec-mt-runtimes-1.0.0.tgz -C /tmp/mtr
+mkdir -p /tmp/mtr && npm pack --pack-destination /tmp/mtr @maustec/mt-runtimes@1.0.1
+tar xzf /tmp/mtr/maustec-mt-runtimes-1.0.1.tgz -C /tmp/mtr
 git clone https://github.com/MausTec/eom-plugins.git /tmp/eom-plugins
 
 # every reference plugin
@@ -162,6 +182,36 @@ iteration, host call with arguments, error message, return value and global vari
 functions with the firmware's permissions instead of the unresolved-function handler). Build
 `test/build/mta_host_rtos` and set `MTA_HOST_FIRMWARE_EVENTS=1` to also replay the firmware's
 synchronous `mode_set` events on motor claim/release through the real event queue.
+
+### Core API descriptor
+
+```sh
+python3 scripts/gen_plugin_api.py --core --out /tmp/core.json      # version from MTA_VERSION
+diff /tmp/mtr/package/api/core/1.3.3.json /tmp/core.json
+```
+
+## Tracking upstream
+
+The *Upstream watch* workflow (`.github/workflows/upstream-watch.yml`) runs every 6 hours and on
+demand. It compares MausTec's current state against the pins in this repository:
+
+| Check | Upstream | Pinned here |
+| --- | --- | --- |
+| `mt-runtimes-npm` | latest `@maustec/mt-runtimes` | `MT_RUNTIMES_VERSION` in `ci.yml` |
+| `core-api` | `core` version marked current in mt-runtimes' `api/catalog.json`, and its fingerprint | `MTA_VERSION`; `core_api_fingerprint` in `.github/upstream-watch.json` |
+| `firmware-release` | highest-versioned edge-o-matic-3000 release | `FIRMWARE_REF` in `ci.yml` |
+| `firmware-submodule` | `lib/mt-actions` commit on the firmware's default branch | `.github/upstream-watch.json` |
+| `eom-plugins` | eom-plugins default branch | `EOM_PLUGINS_REF` in `ci.yml`, or a head reviewed and deliberately not adopted (`eom_plugins_acknowledged_head`) |
+| `mt-actions-repo` | whether `MausTec/mt-actions` is reachable again | (expected 404) |
+
+The workflow keeps one issue per drifted check, labelled `upstream-watch`. When upstream moves
+again it updates that issue, and once the pin matches it closes it. Closing an issue by hand marks
+that value as handled. Run `python3 .github/scripts/upstream_watch.py` locally (needs an
+authenticated `gh`) to print the same report without touching issues.
+
+Scheduled workflows run only from the default branch. GitHub also disables them in public
+repositories after 60 days without activity. If that happens, re-enable the workflow from the
+Actions tab.
 
 ## Behavior notes
 

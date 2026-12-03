@@ -110,11 +110,12 @@ static int find_function(mta_plugin_t* plugin, const char* name) {
     return -1;
 }
 
+// Called without the plugin lock, from any task: reads only name_str, never the string pool.
 static int find_event(mta_plugin_t* plugin, const char* name) {
     if (plugin == NULL || name == NULL) return -1;
 
     for (uint16_t i = 0; i < plugin->event_count; i++) {
-        const char* evt_name = mta_string_get(&plugin->strings, plugin->events[i].name);
+        const char* evt_name = plugin->events[i].name_str;
         if (evt_name != NULL && !strcmp(evt_name, name)) return i;
     }
 
@@ -961,12 +962,46 @@ bool mta_event_has_handler(mta_plugin_t* plugin, const char* event) {
     return find_event(plugin, event) >= 0;
 }
 
+static int invoke(
+    mta_plugin_t* plugin,
+    const char* event,
+    mta_arg_t* args,
+    uint8_t arg_count,
+    mta_scope_t* scope,
+    struct mta_driver_instance* instance,
+    mta_result_t* result
+);
+
 int mta_event_invoke_with_args_scope(
     mta_plugin_t* plugin,
     const char* event,
     mta_arg_t* args,
     uint8_t arg_count,
     mta_scope_t* scope,
+    mta_result_t* result
+) {
+    return invoke(plugin, event, args, arg_count, scope, NULL, result);
+}
+
+int mta_event_invoke_instance(
+    mta_plugin_t* plugin,
+    const char* event,
+    mta_arg_t* args,
+    uint8_t arg_count,
+    struct mta_driver_instance* instance,
+    mta_result_t* result
+) {
+    mta_scope_t* scope = instance != NULL ? instance->scope : NULL;
+    return invoke(plugin, event, args, arg_count, scope, instance, result);
+}
+
+static int invoke(
+    mta_plugin_t* plugin,
+    const char* event,
+    mta_arg_t* args,
+    uint8_t arg_count,
+    mta_scope_t* scope,
+    struct mta_driver_instance* instance,
     mta_result_t* result
 ) {
     int index = -1;
@@ -999,6 +1034,20 @@ int mta_event_invoke_with_args_scope(
         // An event raised from inside a running handler (same task) is queued and dispatched
         // once the current handler has finished, instead of deadlocking or recursing.
         if (xSemaphoreGetMutexHolder(plugin->lock) == xTaskGetCurrentTaskHandle()) {
+            // Only the lock holder (this task) adds entries. An entry for a driver instance holds
+            // a pin on it until the entry has run, so the instance cannot be freed meanwhile; no
+            // pin (instance being destroyed), no entry.
+            if (instance != NULL && plugin->pending_count < MTA_PENDING_EVENTS_MAX &&
+                !mta_driver_instance_pin(instance)) {
+                if (result != NULL) {
+                    result->type = MTA_ARG_INT;
+                    result->val.i = 0;
+                    result->status = -1;
+                }
+
+                return -1;
+            }
+
             if (plugin->pending_count < MTA_PENDING_EVENTS_MAX) {
                 mta_pending_event_t* pending = &plugin->pending[plugin->pending_count];
                 uint8_t count =
@@ -1013,6 +1062,7 @@ int mta_event_invoke_with_args_scope(
 
                 pending->arg_count = count;
                 pending->scope = scope;
+                pending->instance = instance;
                 plugin->pending_count++;
             } else {
                 MTA_LOGW(TAG, "pending event queue full, dropping re-entrant event '%s'", event);
@@ -1068,19 +1118,35 @@ int mta_event_invoke_with_args_scope(
     mta_string_pool_truncate(&plugin->strings, plugin->base_string_count);
 
 #if MTA_HAS_RTOS
-    if (plugin->lock != NULL) xSemaphoreGive(plugin->lock);
+    if (plugin->lock != NULL) {
+        xSemaphoreGive(plugin->lock);
 
-    while (plugin->pending_count != 0) {
-        mta_pending_event_t pending = plugin->pending[0];
-        plugin->pending_count--;
-        memmove(
-            &plugin->pending[0],
-            &plugin->pending[1],
-            plugin->pending_count * sizeof(mta_pending_event_t)
-        );
-        mta_event_invoke_with_args_scope(
-            plugin, pending.name, pending.args, pending.arg_count, pending.scope, NULL
-        );
+        // Run the queued events. Entries are taken under the plugin lock: another task that has
+        // just run a handler of this plugin may be draining the same queue, and the lock holder
+        // may be adding to it. Whoever runs an entry drops its instance pin afterwards. The
+        // unlocked count is only a hint: entries are added by the lock holder, which drains
+        // after giving the lock, so none is left behind.
+        while (plugin->pending_count != 0) {
+            xSemaphoreTake(plugin->lock, portMAX_DELAY);
+            if (plugin->pending_count == 0) {
+                xSemaphoreGive(plugin->lock);
+                break;
+            }
+
+            mta_pending_event_t pending = plugin->pending[0];
+            plugin->pending_count--;
+            memmove(
+                &plugin->pending[0],
+                &plugin->pending[1],
+                plugin->pending_count * sizeof(mta_pending_event_t)
+            );
+            xSemaphoreGive(plugin->lock);
+
+            invoke(
+                plugin, pending.name, pending.args, pending.arg_count, pending.scope, NULL, NULL
+            );
+            if (pending.instance != NULL) mta_driver_instance_unpin(pending.instance);
+        }
     }
 #endif
 

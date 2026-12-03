@@ -449,6 +449,78 @@ static const char* after(const char* hay, const char* needle) {
     return at ? at + strlen(needle) : NULL;
 }
 
+// Events queued by T1 are drained by T2: T1 pauses right after giving the plugin lock (shim hook),
+// so T2, waiting for that lock, runs its own event and then T1's queue.
+static pthread_t _t1;
+static SemaphoreHandle_t _pause_lock;
+static volatile int _pause_t1;
+
+static void* thread_t1(void* v) {
+    _t1 = pthread_self();
+    return thread_dispatch(v);
+}
+
+static void pause_after_give(SemaphoreHandle_t s) {
+    if (s == _pause_lock && _pause_t1 && pthread_equal(pthread_self(), _t1)) {
+        _pause_t1 = 0;
+        usleep(150 * 1000);
+    }
+}
+
+static int h_who(mta_plugin_t* p, mta_scope_t* s, mta_arg_t* a, uint8_t n) {
+    mta_driver_instance_t* inst = (mta_driver_instance_t*)mta_scope_get_user_data(s);
+    // A queued event's instance is pinned while it runs, however the queue is drained.
+    logf_("HOST ping2 dev=%p on %s pinned=%d", mta_driver_instance_get_device(inst),
+          pthread_equal(pthread_self(), _t1) ? "T1" : "other", inst->refs > 0);
+    return mta_return_void(p, s);
+}
+
+static void test_cross_task_drain(mta_plugin_t* unused) {
+    printf("queued events drained by another task\n");
+    mta_plugin_t* q = load("{\"name\":\"drain\",\"type\":\"ble_driver\",\"events\":{"
+                           "\"go\":[{\"fan_out\":[]},{\"slow\":[]}],"
+                           "\"ping2\":[{\"who\":[]}],"
+                           "\"other\":[{\"log\":[\"Q other\"]}],"
+                           "\"disconnect\":[{\"log\":[\"Q disconnected\"]}]}}");
+    mta_driver_instance_t* x = mta_driver_instance_create(q, (void*)0x11, &IO);
+    mta_driver_instance_t* y = mta_driver_instance_create(q, (void*)0x22, &IO);
+    mta_driver_instance_add(x);
+    mta_driver_instance_add(y);
+
+    struct dispatch_arg d1 = { x, "go", -99 }, d2 = { x, "other", -99 };
+    pthread_t th1, th2;
+    reset_log();
+    _pause_lock = q->lock;
+    _pause_t1 = 1;
+    mta_shim_after_give = pause_after_give;
+    pthread_create(&th1, NULL, thread_t1, &d1);
+    usleep(50 * 1000); // T1 in "slow"; ping2 queued for x and y
+    CHECK(q->pending_count == 2 && q->pending[0].instance != NULL && q->pending[1].instance != NULL,
+          "queued entries carry their instance (%u)", q->pending_count);
+    CHECK(x->refs == 2 && y->refs == 1, "entries pin x and y (x %u, y %u)", x->refs, y->refs);
+    pthread_create(&th2, NULL, thread_dispatch, &d2); // waits for the plugin lock
+    usleep(20 * 1000);
+    mta_driver_instance_destroy(y); // must wait for y's queued event, run by T2
+    logf_("MAIN destroy y done");
+    pthread_join(th1, NULL);
+    pthread_join(th2, NULL);
+    mta_shim_after_give = NULL;
+
+    char dev_y[64];
+    snprintf(dev_y, sizeof(dev_y), "HOST ping2 dev=%p on other pinned=1", (void*)0x22);
+    const char* ran_y = strstr(_log, dev_y);
+    const char* gone = strstr(_log, "HOST log(Q disconnected)");
+    CHECK(strstr(_log, "HOST fan_out handled=2"), "queued for both:\n%s", _log);
+    CHECK(ran_y && gone && ran_y < gone, "T2 ran y's queued event before y was destroyed:\n%s", _log);
+    CHECK(!strstr(_log, "on T1"), "T1 ran none of its queued events (paused):\n%s", _log);
+    CHECK(x->refs == 0 && q->pending_count == 0, "all pins dropped (x %u, queue %u)", x->refs,
+          q->pending_count);
+
+    mta_driver_instance_destroy(x);
+    mta_plugin_free(q);
+    free(q);
+}
+
 static void test_instance_lifetime(void) {
     printf("instance lifetime (pins, destroy waits)\n");
     mta_plugin_t* a = load("{\"name\":\"slowdrv\",\"type\":\"ble_driver\",\"events\":{"
@@ -529,6 +601,8 @@ static void test_instance_lifetime(void) {
     CHECK(x->refs == 0, "pins released after the queue ran (%u)", x->refs);
     mta_driver_instance_destroy(x);
 
+    test_cross_task_drain(p);
+
     mta_plugin_free(a);
     free(a);
     mta_plugin_free(b);
@@ -552,6 +626,7 @@ int main(int argc, char** argv) {
     mta_register_system_function("reenter", h_reenter, NULL);
     mta_register_system_function("slow", h_slow, NULL);
     mta_register_system_function("fan_out", h_fan_out, NULL);
+    mta_register_system_function("who", h_who, NULL);
     mta_register_system_function("ble_write", h_ble_write, "ble:write");
     mta_register_system_function("log", h_log, NULL);
     mta_register_event("arousal_change", "arousal:read");

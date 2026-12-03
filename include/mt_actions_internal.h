@@ -116,6 +116,10 @@ typedef struct mta_event_def {
     mta_var_def_t* locals;   // +0x0c
     uint16_t* params;        // +0x10 positional parameter names
     uint8_t param_count;     // +0x14
+    // The name's text, set once loading is done. It lives in the persistent part of the string
+    // pool, whose texts never move; the pool's pointer array can (intern reallocs it while a
+    // handler runs), so lookups from other tasks use this instead of the pool.
+    const char* name_str;
 } mta_event_def_t;
 
 /**
@@ -166,6 +170,9 @@ typedef struct mta_pending_event {
     mta_arg_t args[MTA_PENDING_EVENT_ARGS_MAX];     // +0x20
     uint8_t arg_count;                              // +0x40
     mta_scope_t* scope;                             // +0x44
+    // Driver instance owning scope, pinned while the event is queued (mta_driver.c); unpinned
+    // by whichever task runs the event. NULL for events not sent to a driver instance.
+    struct mta_driver_instance* instance;
 } mta_pending_event_t;
 #endif
 
@@ -227,6 +234,25 @@ struct mta_driver_instance {
 
 /** Whether the plugin has a handler for the event and the permission it needs. */
 bool mta_event_has_handler(mta_plugin_t* plugin, const char* event);
+
+/**
+ * mta_event_invoke_with_args_scope for a driver instance's scope (instance pinned by the caller).
+ * If the event has to be queued (raised inside a running handler of the plugin on this task),
+ * the queued entry takes its own pin on the instance, or the event is refused (-1) if the
+ * instance is being destroyed.
+ */
+int mta_event_invoke_instance(
+    mta_plugin_t* plugin,
+    const char* event,
+    mta_arg_t* args,
+    uint8_t arg_count,
+    struct mta_driver_instance* instance,
+    mta_result_t* result
+);
+
+/** Pin / unpin a driver instance (mta_driver.c). Pinning fails once destroy has started. */
+bool mta_driver_instance_pin(struct mta_driver_instance* instance);
+void mta_driver_instance_unpin(struct mta_driver_instance* instance);
 
 typedef struct mta_system_function_entry {
     const char* name;

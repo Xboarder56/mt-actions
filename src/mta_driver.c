@@ -18,10 +18,10 @@
  * nothing takes a plugin lock or calls out with L held.
  *
  * An event dispatched to an instance from inside a handler of the same plugin on the same task is
- * queued by mta_event_invoke_with_args_scope (with the instance's scope) and runs after that
- * handler. The instance stays pinned until then: the pin is recorded per (instance, task) and
- * dropped when the outermost dispatch to that plugin on that task returns, which is after the
- * queue has been run.
+ * queued by mta_event_invoke_instance (with the instance's scope) and runs after that handler,
+ * possibly on another task that drains the plugin's queue. The queued entry holds its own pin,
+ * dropped by whichever task runs it; if the instance cannot be pinned (destroy has started) the
+ * event is refused instead of queued.
  */
 
 static mta_driver_instance_t* _instances = NULL;
@@ -42,53 +42,6 @@ static void list_unlock(void) {
     if (_instances_lock != NULL) xSemaphoreGiveRecursive(_instances_lock);
 }
 
-// Pins kept for queued re-entrant events (see above). Entries merge per (instance, task), so a
-// handful covers every connected device on every dispatching task.
-#define DEFERRED_PINS_MAX 16
-
-typedef struct {
-    mta_driver_instance_t* instance;
-    TaskHandle_t task;
-    uint16_t count;
-} deferred_pin_t;
-
-static deferred_pin_t _deferred[DEFERRED_PINS_MAX];
-
-// L held. Adds a pin on instance owned by (instance, task) until release_deferred().
-static bool defer_pin_locked(mta_driver_instance_t* instance, TaskHandle_t task) {
-    deferred_pin_t* slot = NULL;
-
-    for (int i = 0; i < DEFERRED_PINS_MAX; i++) {
-        if (_deferred[i].instance == instance && _deferred[i].task == task) {
-            slot = &_deferred[i];
-            break;
-        }
-        if (slot == NULL && _deferred[i].instance == NULL) slot = &_deferred[i];
-    }
-
-    if (slot == NULL) return false;
-    if (slot->instance == NULL) {
-        slot->instance = instance;
-        slot->task = task;
-        slot->count = 0;
-    }
-    slot->count++;
-    instance->refs++;
-    return true;
-}
-
-static void release_deferred(mta_plugin_t* plugin, TaskHandle_t task) {
-    list_lock();
-    for (int i = 0; i < DEFERRED_PINS_MAX; i++) {
-        deferred_pin_t* d = &_deferred[i];
-        if (d->instance == NULL || d->task != task || d->instance->plugin != plugin) continue;
-        d->instance->refs -= d->count;
-        d->instance = NULL;
-        d->task = NULL;
-        d->count = 0;
-    }
-    list_unlock();
-}
 #else
 void mta_driver_init_lock(void) {}
 static void list_lock(void) {}
@@ -138,7 +91,7 @@ static mta_driver_instance_t* walk_next(uint32_t* below, const char* event) {
     return instance;
 }
 
-static bool pin(mta_driver_instance_t* instance) {
+bool mta_driver_instance_pin(mta_driver_instance_t* instance) {
     list_lock();
     bool live = !instance->dead;
     if (live) instance->refs++;
@@ -146,7 +99,7 @@ static bool pin(mta_driver_instance_t* instance) {
     return live;
 }
 
-static void unpin(mta_driver_instance_t* instance) {
+void mta_driver_instance_unpin(mta_driver_instance_t* instance) {
     list_lock();
     if (instance->refs > 0) instance->refs--;
     list_unlock();
@@ -156,30 +109,7 @@ static void unpin(mta_driver_instance_t* instance) {
 static int invoke(
     mta_driver_instance_t* instance, const char* event, mta_arg_t* value, mta_result_t* result
 ) {
-    mta_plugin_t* plugin = instance->plugin;
-#if MTA_HAS_RTOS
-    TaskHandle_t self = xTaskGetCurrentTaskHandle();
-    bool nested = plugin->lock != NULL && xSemaphoreGetMutexHolder(plugin->lock) == self;
-#endif
-
-    int ret = mta_event_invoke_with_args_scope(plugin, event, value, 1, instance->scope, result);
-
-#if MTA_HAS_RTOS
-    if (nested) {
-        // Queued with this instance's scope; runs when the running handler of this plugin ends.
-        if (ret == 0) {
-            list_lock();
-            bool kept = defer_pin_locked(instance, self);
-            list_unlock();
-            if (!kept) MTA_LOGW("mt-actions:driver", "no slot to keep a queued event's instance pinned");
-        }
-    } else {
-        // Outermost dispatch to this plugin on this task: its queued events have run.
-        release_deferred(plugin, self);
-    }
-#endif
-
-    return ret;
+    return mta_event_invoke_instance(instance->plugin, event, value, 1, instance, result);
 }
 
 static void fail_result(mta_result_t* result) {
@@ -275,7 +205,7 @@ int mta_driver_instance_dispatch(
     mta_driver_instance_t* instance, const char* event, int arg, mta_result_t* result
 ) {
     if (instance == NULL || instance->plugin == NULL || instance->scope == NULL || event == NULL ||
-        !mta_event_has_handler(instance->plugin, event) || !pin(instance)) {
+        !mta_event_has_handler(instance->plugin, event) || !mta_driver_instance_pin(instance)) {
         fail_result(result);
         return -1;
     }
@@ -283,7 +213,7 @@ int mta_driver_instance_dispatch(
     mta_arg_t value = { 0 };
     value.val.i = arg;
     int ret = invoke(instance, event, &value, result);
-    unpin(instance);
+    mta_driver_instance_unpin(instance);
     return ret;
 }
 
@@ -298,7 +228,7 @@ int mta_driver_instance_dispatch_all(const char* event, int arg) {
         mta_arg_t value = { 0 };
         value.val.i = arg;
         if (invoke(instance, event, &value, NULL) == 0) handled++;
-        unpin(instance);
+        mta_driver_instance_unpin(instance);
     }
 
     return handled;
@@ -312,7 +242,7 @@ void mta_driver_instance_foreach(mta_driver_instance_cb_t cb, void* arg) {
 
     while ((instance = walk_next(&below, NULL)) != NULL) {
         cb(instance, arg);
-        unpin(instance);
+        mta_driver_instance_unpin(instance);
     }
 }
 

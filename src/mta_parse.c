@@ -239,6 +239,11 @@ void mta_load_plugin(mta_plugin_t** out, cJSON* root) {
 
     plugin->base_string_count = plugin->strings.count;
 
+    // No more persistent strings: event lookups can use the texts directly (see name_str).
+    for (uint16_t i = 0; i < plugin->event_count; i++) {
+        plugin->events[i].name_str = mta_string_get(&plugin->strings, plugin->events[i].name);
+    }
+
     // Locals that shadow a plugin global would silently break global propagation.
     for (uint16_t i = 0; i < plugin->function_count; i++) {
         for (mta_var_def_t* local = plugin->functions[i].locals; local != NULL;

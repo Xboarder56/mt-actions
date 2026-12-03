@@ -947,6 +947,20 @@ void mta_capture_result(mta_plugin_t* plugin, mta_scope_t* scope, mta_result_t* 
     }
 }
 
+// The same check mta_event_invoke_with_args_scope makes before it takes the plugin lock.
+bool mta_event_has_handler(mta_plugin_t* plugin, const char* event) {
+    if (plugin == NULL || event == NULL) return false;
+
+    for (uint16_t i = 0; i < _event_count; i++) {
+        if (!strcmp(_events[i].name, event)) {
+            if (!mta_check_permission(plugin, _events[i].permission)) return false;
+            break;
+        }
+    }
+
+    return find_event(plugin, event) >= 0;
+}
+
 int mta_event_invoke_with_args_scope(
     mta_plugin_t* plugin,
     const char* event,

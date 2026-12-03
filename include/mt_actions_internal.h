@@ -218,7 +218,15 @@ struct mta_driver_instance {
     void* device;                  // +0x08
     const mta_io_backend_t* io;    // +0x0c
     struct mta_driver_instance* next; // +0x10
+    // Lifetime, guarded by the instance list lock (mta_driver.c). Appended after the original
+    // fields so their offsets stay.
+    uint32_t seq;  // order of mta_driver_instance_add; walks resume from it
+    uint16_t refs; // pins: walks, dispatches and queued re-entrant events using the instance
+    bool dead;     // destroy has started; no new pins
 };
+
+/** Whether the plugin has a handler for the event and the permission it needs. */
+bool mta_event_has_handler(mta_plugin_t* plugin, const char* event);
 
 typedef struct mta_system_function_entry {
     const char* name;

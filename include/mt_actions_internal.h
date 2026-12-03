@@ -209,6 +209,9 @@ struct mta_scope {
     struct mta_scope* parent;   // +0x18
 };
 
+/** Creates the driver instance list lock. Called once from mta_init_builtins(). */
+void mta_driver_init_lock(void);
+
 struct mta_driver_instance {
     mta_plugin_t* plugin;          // +0x00
     mta_scope_t* scope;            // +0x04

@@ -144,6 +144,11 @@ typedef struct mta_match {
     uint16_t serial;
     uint16_t ble_name;
     uint16_t ble_name_prefix;
+    // Texts of ble_name / ble_name_prefix (NULL if unset), set once loading is done: read from
+    // other tasks without the plugin lock, so not through the pool's pointer array (see
+    // mta_event_def_t.name_str).
+    const char* ble_name_str;
+    const char* ble_name_prefix_str;
 } mta_match_t;
 
 /**
@@ -202,6 +207,7 @@ struct mta_plugin {
     cJSON* permissions;
     cJSON* config;
     cJSON* config_schema;
+    const char* display_name_str; // text of display_name, set at load (see mta_match_t)
 };
 
 struct mta_scope {

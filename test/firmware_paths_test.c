@@ -352,6 +352,7 @@ static void test_driver_instances(const char* lovense_path) {
     CHECK(p && !strcmp(mta_plugin_get_type(p), "ble_driver"), "ble_driver type");
     CHECK(!strcmp(mta_plugin_get_match_ble_name_prefix(p), "LVS-"), "ble_name_prefix");
     CHECK(mta_plugin_get_match_ble_name(p) == NULL, "no exact ble_name");
+    CHECK(!strcmp(mta_plugin_get_display_name(p), "Lovense Driver"), "display name");
 
     void* device = (void*)0xD0;
     mta_driver_instance_t* inst = mta_driver_instance_create(p, device, &IO);
@@ -401,6 +402,19 @@ static void test_driver_instances(const char* lovense_path) {
     uint16_t pool = p->strings.count;
     for (int i = 0; i < 200; i++) mta_driver_instance_dispatch(inst, "speed_change", i, NULL);
     CHECK(p->strings.count == pool, "string pool stable (%u -> %u)", pool, p->strings.count);
+
+    // Texts read without the plugin lock do not go through the pool's pointer array, which grows
+    // (realloc) when a handler interns strings.
+    for (int i = 0; i < 64; i++) {
+        char tmp[16];
+        snprintf(tmp, sizeof(tmp), "grow%d", i);
+        mta_string_intern(&p->strings, tmp);
+    }
+    CHECK(!strcmp(mta_plugin_get_match_ble_name_prefix(p), "LVS-") &&
+              !strcmp(mta_plugin_get_display_name(p), "Lovense Driver") &&
+              mta_event_has_handler(p, "speed_change"),
+          "cached texts survive pool growth");
+    mta_string_pool_truncate(&p->strings, p->base_string_count);
 
     count_cb_n = 0;
     mta_driver_instance_foreach(nested_dispatch_cb, NULL);

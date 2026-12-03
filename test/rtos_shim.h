@@ -32,9 +32,12 @@ static inline BaseType_t xSemaphoreTake(SemaphoreHandle_t s, TickType_t t) {
     s->held = 1;
     return pdTRUE;
 }
+// Test hook: called after a (non-recursive) mutex is given. Weak, so a test may define it once.
+__attribute__((weak)) void (*mta_shim_after_give)(SemaphoreHandle_t s) = NULL;
 static inline BaseType_t xSemaphoreGive(SemaphoreHandle_t s) {
     s->held = 0;
     pthread_mutex_unlock(&s->m);
+    if (mta_shim_after_give != NULL) mta_shim_after_give(s);
     return pdTRUE;
 }
 static inline SemaphoreHandle_t xSemaphoreCreateRecursiveMutex(void) {

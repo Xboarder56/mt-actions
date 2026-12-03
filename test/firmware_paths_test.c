@@ -422,6 +422,121 @@ static void test_driver_instances(const char* lovense_path) {
     free(p);
 }
 
+// ---- instance lifetime: handlers do not hold the instance list -----------------------------
+
+static int h_fan_out(mta_plugin_t* p, mta_scope_t* s, mta_arg_t* a, uint8_t n) {
+    // Same plugin, same task: queued for every instance of it, run after this handler.
+    int handled = mta_driver_instance_dispatch_all("ping2", 0);
+    logf_("HOST fan_out handled=%d", handled);
+    return mta_return_void(p, s);
+}
+
+struct dispatch_arg {
+    mta_driver_instance_t* inst;
+    const char* event;
+    int ret;
+};
+
+static void* thread_dispatch(void* v) {
+    struct dispatch_arg* d = v;
+    d->ret = mta_driver_instance_dispatch(d->inst, d->event, 0, NULL);
+    logf_("T2 %s done", d->event);
+    return NULL;
+}
+
+static const char* after(const char* hay, const char* needle) {
+    const char* at = hay ? strstr(hay, needle) : NULL;
+    return at ? at + strlen(needle) : NULL;
+}
+
+static void test_instance_lifetime(void) {
+    printf("instance lifetime (pins, destroy waits)\n");
+    mta_plugin_t* a = load("{\"name\":\"slowdrv\",\"type\":\"ble_driver\",\"events\":{"
+                           "\"slow_evt\":[{\"slow\":[]}]}}"); // no disconnect handler
+    mta_plugin_t* b = load("{\"name\":\"fastdrv\",\"type\":\"ble_driver\",\"events\":{"
+                           "\"ping\":[{\"log\":[\"B ping\"]}]}}");
+    CHECK(a && b, "load");
+    if (!a || !b) return;
+
+    mta_driver_instance_t* ia = mta_driver_instance_create(a, (void*)0xA, &IO);
+    mta_driver_instance_t* ib = mta_driver_instance_create(b, (void*)0xB, &IO);
+    mta_driver_instance_add(ia);
+    mta_driver_instance_add(ib);
+
+    // While another task is inside a slow handler of A: events A does not handle, other drivers
+    // and walks do not wait for it; destroying A waits until it has finished.
+    struct dispatch_arg d = { ia, "slow_evt", -99 };
+    pthread_t th;
+    reset_log();
+    _closed = 0;
+    pthread_create(&th, NULL, thread_dispatch, &d);
+    usleep(50 * 1000);
+    CHECK(ia->refs == 1, "running handler pins its instance (%u)", ia->refs);
+    CHECK(mta_driver_instance_dispatch_all("no_such_event", 0) == 0, "unhandled event");
+    logf_("MAIN unhandled done");
+    CHECK(mta_driver_instance_dispatch_all("ping", 0) == 1, "other driver handled");
+    logf_("MAIN ping done");
+    count_cb_n = 0;
+    mta_driver_instance_foreach(count_cb, NULL);
+    CHECK(count_cb_n == 2, "walk sees both (%d)", count_cb_n);
+    logf_("MAIN walk done");
+    mta_driver_instance_destroy(ia);
+    logf_("MAIN destroy done");
+    pthread_join(th, NULL);
+
+    const char* slow_end = strstr(_log, "HOST slow end");
+    CHECK(d.ret == 0, "slow handler ran (%d)", d.ret);
+    CHECK(slow_end && strstr(_log, "MAIN walk done") < slow_end,
+          "unhandled event, other driver and walk did not wait:\n%s", _log);
+    CHECK(strstr(_log, "HOST log(B ping)") < slow_end, "B ping before slow end");
+    // A has no disconnect handler, so only the pin keeps destroy from freeing it under T2.
+    CHECK(after(slow_end, "MAIN destroy done") != NULL && _closed == 1,
+          "destroy waited for the running handler:\n%s", _log);
+
+    count_cb_n = 0;
+    mta_driver_instance_foreach(count_cb, NULL);
+    CHECK(count_cb_n == 1, "destroyed instance gone (%d)", count_cb_n);
+
+    // A walk resumes after an instance destroyed meanwhile (by seq, not through its links).
+    mta_driver_instance_destroy(ib);
+    CHECK(mta_driver_instance_dispatch_all("ping", 0) == 0, "no instances left");
+
+    // Re-entrant events queued for sibling instances keep them pinned until they have run.
+    mta_plugin_t* p = load("{\"name\":\"fan\",\"type\":\"ble_driver\",\"events\":{"
+                           "\"go\":[{\"fan_out\":[]},{\"slow\":[]}],"
+                           "\"ping2\":[{\"log\":[\"P ping2\"]}],"
+                           "\"disconnect\":[{\"log\":[\"P disconnected\"]}]}}");
+    mta_driver_instance_t* x = mta_driver_instance_create(p, (void*)0x1, &IO);
+    mta_driver_instance_t* y = mta_driver_instance_create(p, (void*)0x2, &IO);
+    mta_driver_instance_add(x);
+    mta_driver_instance_add(y);
+
+    struct dispatch_arg dx = { x, "go", -99 };
+    reset_log();
+    pthread_create(&th, NULL, thread_dispatch, &dx);
+    usleep(50 * 1000); // T2 is in "slow" with ping2 queued for x and y
+    CHECK(y->refs == 1 && x->refs == 2, "queued events pin x and y (x %u, y %u)", x->refs, y->refs);
+    mta_driver_instance_destroy(y);
+    logf_("MAIN destroy y done");
+    pthread_join(th, NULL);
+
+    const char* p1 = strstr(_log, "HOST log(P ping2)");
+    const char* p2 = p1 ? strstr(p1 + 1, "HOST log(P ping2)") : NULL;
+    const char* gone = strstr(_log, "HOST log(P disconnected)");
+    CHECK(strstr(_log, "HOST fan_out handled=2"), "queued for both instances:\n%s", _log);
+    CHECK(p1 && p2 && gone && p2 < gone, "queued events ran before destroy:\n%s", _log);
+
+    CHECK(x->refs == 0, "pins released after the queue ran (%u)", x->refs);
+    mta_driver_instance_destroy(x);
+
+    mta_plugin_free(a);
+    free(a);
+    mta_plugin_free(b);
+    free(b);
+    mta_plugin_free(p);
+    free(p);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s <lovense plugin.json>\n", argv[0]);
@@ -436,6 +551,7 @@ int main(int argc, char** argv) {
     mta_register_system_function("record", h_record, NULL);
     mta_register_system_function("reenter", h_reenter, NULL);
     mta_register_system_function("slow", h_slow, NULL);
+    mta_register_system_function("fan_out", h_fan_out, NULL);
     mta_register_system_function("ble_write", h_ble_write, "ble:write");
     mta_register_system_function("log", h_log, NULL);
     mta_register_event("arousal_change", "arousal:read");
@@ -447,6 +563,7 @@ int main(int argc, char** argv) {
     test_reentrant_queue();
     test_cross_task_lock();
     test_driver_instances(argv[1]);
+    test_instance_lifetime();
 
     printf("%d/%d checks passed\n", _checks - _fails, _checks);
     return _fails ? 1 : 0;

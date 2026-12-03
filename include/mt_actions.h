@@ -452,7 +452,10 @@ mta_driver_instance_create(mta_plugin_t* plugin, void* device, const mta_io_back
 
 /**
  * @brief Fire "disconnect", close the I/O backend, and free the instance and its scope.
- * Removes the instance from the global list if still present.
+ * Removes the instance from the global list if still present. With an RTOS, first waits until
+ * no other task is using the instance (walk, dispatch, or a queued re-entrant event), so the
+ * teardown runs on the calling task. Must not be called while the calling task itself uses the
+ * instance (inside one of its plugin's handlers or a foreach callback): it would wait forever.
  */
 void mta_driver_instance_destroy(mta_driver_instance_t* instance);
 
@@ -465,6 +468,7 @@ int mta_driver_instance_dispatch(
 
 /**
  * @brief Dispatch an event to every registered instance. Returns the number that handled it.
+ * Instances without a handler for the event are skipped without waiting on their plugin.
  */
 int mta_driver_instance_dispatch_all(const char* event, int arg);
 

@@ -4,6 +4,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 typedef void* TaskHandle_t;
 typedef int BaseType_t;
@@ -18,6 +19,7 @@ typedef struct shim_mutex {
 } * SemaphoreHandle_t;
 
 static inline TaskHandle_t xTaskGetCurrentTaskHandle(void) { return (TaskHandle_t)pthread_self(); }
+static inline void vTaskDelay(TickType_t ticks) { usleep(ticks * 10000u); } // 100 Hz tick
 static inline SemaphoreHandle_t xSemaphoreCreateMutex(void) {
     SemaphoreHandle_t s = calloc(1, sizeof(*s));
     pthread_mutex_init(&s->m, NULL);

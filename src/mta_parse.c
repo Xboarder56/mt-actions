@@ -239,10 +239,22 @@ void mta_load_plugin(mta_plugin_t** out, cJSON* root) {
 
     plugin->base_string_count = plugin->strings.count;
 
-    // No more persistent strings: event lookups can use the texts directly (see name_str).
+    // No more persistent strings. Their texts never move or get freed before the plugin, unlike
+    // the pool's pointer array, which mta_string_intern can realloc while a handler runs. Lookups
+    // made without the plugin lock (event names, BLE match, display name) use these texts.
     for (uint16_t i = 0; i < plugin->event_count; i++) {
         plugin->events[i].name_str = mta_string_get(&plugin->strings, plugin->events[i].name);
     }
+
+    if (plugin->match != NULL) {
+        mta_match_t* m = plugin->match;
+        if (m->ble_name != 0) m->ble_name_str = mta_string_get(&plugin->strings, m->ble_name);
+        if (m->ble_name_prefix != 0) {
+            m->ble_name_prefix_str = mta_string_get(&plugin->strings, m->ble_name_prefix);
+        }
+    }
+
+    plugin->display_name_str = mta_string_get(&plugin->strings, plugin->display_name);
 
     // Locals that shadow a plugin global would silently break global propagation.
     for (uint16_t i = 0; i < plugin->function_count; i++) {
@@ -423,7 +435,7 @@ const char* mta_plugin_get_name(mta_plugin_t* plugin) {
 const char* mta_plugin_get_display_name(mta_plugin_t* plugin) {
     if (plugin == NULL) return NULL;
 
-    const char* name = mta_string_get(&plugin->strings, plugin->display_name);
+    const char* name = plugin->display_name_str;
     if (name == NULL || name[0] == '\0') return plugin->name;
     return name;
 }
@@ -526,14 +538,12 @@ cJSON* mta_plugin_serialize_config(mta_plugin_t* plugin) {
 
 const char* mta_plugin_get_match_ble_name(mta_plugin_t* plugin) {
     if (plugin == NULL || plugin->match == NULL) return NULL;
-    if (plugin->match->ble_name == 0) return NULL;
-    return mta_string_get(&plugin->strings, plugin->match->ble_name);
+    return plugin->match->ble_name_str;
 }
 
 const char* mta_plugin_get_match_ble_name_prefix(mta_plugin_t* plugin) {
     if (plugin == NULL || plugin->match == NULL) return NULL;
-    if (plugin->match->ble_name_prefix == 0) return NULL;
-    return mta_string_get(&plugin->strings, plugin->match->ble_name_prefix);
+    return plugin->match->ble_name_prefix_str;
 }
 
 void mta_plugin_iterate_config_fields(

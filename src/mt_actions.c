@@ -37,6 +37,7 @@ void mta_plugin_init(mta_plugin_t* plugin) {
 
     plugin->base_string_count = 0;
     plugin->display_name = 0;
+    plugin->display_name_str = NULL;
     plugin->match = NULL;
     plugin->reserved = NULL;
     plugin->globals = NULL;

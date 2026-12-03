@@ -39,7 +39,7 @@ v1.3.3 here adds those doc comments to `src/mta_builtins.c`. It also adds a `--c
 | Firmware `v2.1.0-rc.1` builds with this library | Yes |
 | Behavior vs official runtime, all 10 eom-plugins (20 scenarios) | Identical traces |
 | Behavior vs official runtime, edge-case suites (~230k trace lines) | Identical* |
-| Firmware-only paths (event lock / re-entrant queue, driver instances, permissions) | 60/60 host tests |
+| Firmware-only paths (event lock / re-entrant queue, driver instances and their lifetime, permissions) | 84/84 host tests |
 | Machine code vs official image (98 functions) | 45 identical, ~82% mean similarity |
 | Generated `plugin-api.json` vs published `api/edge-o-matic/eom3k/2.1.0-rc.1.json` | Byte-identical |
 | Generated core descriptor (`gen_plugin_api.py --core`) vs published `api/core/1.3.3.json` | Byte-identical |

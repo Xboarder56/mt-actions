@@ -25,7 +25,7 @@ extern "C" {
 #include <stddef.h>
 #include <stdint.h>
 
-#define MTA_VERSION "1.3.2"
+#define MTA_VERSION "1.3.3"
 
 struct mta_plugin;
 struct mta_scope;

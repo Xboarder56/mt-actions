@@ -526,6 +526,81 @@ static void test_config_schema(void) {
     free(p);
 }
 
+// A plugin of many small parts: with the load arena, they come from a few chunks.
+static void test_load_arena(void) {
+    enum { EVENTS = 60 };
+    size_t size = EVENTS * 200 + 256;
+    char* json = malloc(size);
+    char* at = json + snprintf(json, size, "{\"name\":\"big\",\"type\":\"feature\","
+                                           "\"description\":\"d\",\"vars\":{\"total\":0},"
+                                           "\"events\":{");
+
+    for (int i = 0; i < EVENTS; i++) {
+        at += snprintf(at, size - (at - json),
+                       "%s\"ev%d\":{\"args\":[\"x\"],\"vars\":[\"local%d\"],\"actions\":["
+                       "{\"if\":{\"gt\":[\"$x\",0],\"then\":[{\"record\":[%d,\"$x\"]},"
+                       "{\"log\":\"text %d\"}],\"else\":[{\"record\":[-%d]}]}}]}",
+                       i ? "," : "", i, i, i, i, i);
+    }
+
+    snprintf(at, size - (at - json), "}}");
+    mta_plugin_t* p = load(json);
+    free(json);
+    CHECK(p != NULL, "large plugin loads");
+    if (p == NULL) return;
+
+    CHECK(!strcmp(mta_plugin_get_name(p), "big") && !strcmp(mta_plugin_get_type(p), "feature") &&
+              !strcmp(mta_plugin_get_description(p), "d"), "name, type and description");
+    CHECK(p->strings.arena == NULL, "strings made after the load are not kept with the plugin");
+
+#if MTA_LOAD_ARENA
+    int chunks = 0, own = 0;
+    for (mta_arena_chunk_t* c = p->arena.chunks; c != NULL; c = c->next) {
+        chunks++;
+        if (c->size == 0) own++;
+    }
+
+    // The events array (60 entries) is larger than a chunk and has one of its own.
+    CHECK(chunks > 10 && own == 1, "chunks: %d, of which %d for one large block", chunks, own);
+    CHECK(p->strings.fixed == p->base_string_count && p->strings.fixed == p->strings.count,
+          "every string of the load is in the arena (%u of %u)", p->strings.fixed, p->strings.count);
+#endif
+
+    // Every part is intact and its own: each event answers with its own numbers and text.
+    mta_scope_t* s = scope_for(p);
+    int wrong = 0;
+
+    for (int i = 0; i < EVENTS; i++) {
+        char name[16], expect[96];
+        mta_result_t r;
+        snprintf(name, sizeof(name), "ev%d", i);
+        reset_log();
+        if (fire(p, s, name, 7, &r) != 0) wrong++;
+        snprintf(expect, sizeof(expect), "HOST record(%d,7) argc=2\n", i);
+        if (strstr(_log, expect) == NULL || strstr(_log, "argc=1") != NULL) wrong++;
+        snprintf(expect, sizeof(expect), "HOST log(text %d)\n", i);
+        if (strstr(_log, expect) == NULL) wrong++;
+        reset_log();
+        if (fire(p, s, name, 0, &r) != 0) wrong++;
+        snprintf(expect, sizeof(expect), "HOST record(%d) argc=1\n", -i);
+        if (strstr(_log, expect) == NULL || strstr(_log, "HOST log") != NULL) wrong++;
+    }
+
+    CHECK(wrong == 0, "%d wrong answers from the events; last log:\n%s", wrong, _log);
+
+    // Run-time strings come and go on the heap, and leave the strings of the load alone.
+    CHECK(p->strings.count == p->base_string_count, "no run-time string left (%u)", p->strings.count);
+    uint16_t id = mta_string_intern(&p->strings, "made at run time");
+    CHECK(id == p->base_string_count, "a new string is after those of the load");
+    mta_string_pool_truncate(&p->strings, p->base_string_count);
+    CHECK(!strcmp(mta_string_get(&p->strings, p->display_name), "<untitled>") &&
+              !strcmp(p->events[EVENTS - 1].name_str, "ev59"), "texts of the load still there");
+
+    mta_scope_destroy(s);
+    mta_plugin_free(p);
+    free(p);
+}
+
 static void test_cross_task_lock(void) {
     printf("cross-task serialization\n");
     mta_plugin_t* p = load("{\"name\":\"lock\",\"events\":{\"slow\":[{\"slow\":[]}]}}");
@@ -872,6 +947,7 @@ int main(int argc, char** argv) {
     test_reentrant_queue();
     test_queued_string_args();
     test_config_schema();
+    test_load_arena();
     test_cross_task_lock();
     test_driver_instances(argv[1]);
     test_instance_lifetime();

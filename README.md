@@ -39,7 +39,7 @@ v1.3.3 here adds those doc comments to `src/mta_builtins.c`. It also adds a `--c
 | Firmware `v2.1.0-rc.1` builds with this library | Yes |
 | Behavior vs official runtime, all 10 eom-plugins (20 scenarios) | Identical traces |
 | Behavior vs official runtime, edge-case suites (~230k trace lines) | Identical* |
-| Firmware-only paths (event lock / re-entrant queue, driver instances and their lifetime, permissions, settings schema) | 120/120 host tests |
+| Firmware-only paths (event lock / re-entrant queue, driver instances and their lifetime, permissions, settings schema, load arena) | 129/129 host tests |
 | Machine code vs official image (98 functions) | 45 identical, ~82% mean similarity |
 | Generated `plugin-api.json` vs published `api/edge-o-matic/eom3k/2.1.0-rc.1.json` | Byte-identical |
 | Generated core descriptor (`gen_plugin_api.py --core`) vs published `api/core/1.3.3.json` | Byte-identical |
@@ -53,13 +53,14 @@ yields INT_MIN, the ESP32 saturates to INT_MAX), so it is excluded from the suit
 | Path | Contents |
 | --- | --- |
 | `include/mt_actions.h` | Public API used by the firmware |
-| `include/mt_actions_internal.h` | Data structures (layouts match the shipped runtime) |
+| `include/mt_actions_internal.h` | Data structures. Actions, conditions, arguments and scopes have the layouts of the shipped runtime; the plugin, its string pool and its settings schema were changed to save memory |
 | `src/mt_actions.c` | Plugin lifecycle, config-save hook, builtin registration |
 | `src/mta_args.c` | `mta_read_args`, argument coercion, variadic iterator |
 | `src/mta_builtins.c` | `eq neq gt lt gte lte set add sub inc dec strcmp strlen charat getbyte setbyte mul div mod round chr to_string concat get_config set_config` |
 | `src/mta_driver.c` | Driver instances (one persistent scope per connected BLE device) |
 | `src/mta_exec.c` | Interpreter, variable resolution, errors, host dispatch, event invocation |
 | `src/mta_parse.c` | Plugin JSON loader, config schema, action and condition parsing |
+| `src/mta_arena.c` | Load arena: what the loader builds comes from a few chunks instead of one heap block each (`MTA_LOAD_ARENA=0` turns it off) |
 | `src/mta_pool.c`, `mta_scope.c`, `mta_hash.c`, `mta_value.c` | String pool, scopes, accessors, return helpers |
 | `scripts/gen_plugin_api.py` | PlatformIO post-build step that writes `plugin-api.json` and `.sha256`; `--core` describes the builtins |
 | `.github/scripts/upstream_watch.py` | Upstream change detector run by the *Upstream watch* workflow |

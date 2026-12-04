@@ -203,12 +203,52 @@ typedef struct mta_config_schema {
 void mta_config_schema_free(mta_config_schema_t* schema);
 
 /**
+ * @brief Load arena: what a plugin's JSON is loaded into (events, functions, actions, arguments,
+ * conditions, variables, and the texts of the persistent strings).
+ *
+ * None of it is freed or resized before the plugin is, so it is taken from a few chunks instead
+ * of one heap block each: a large plugin has several hundred such blocks of 8 to 36 bytes, and
+ * every heap block costs a header and rounding. Space is only ever handed out; mta_plugin_free()
+ * frees the chunks.
+ *
+ * MTA_LOAD_ARENA=0 builds the loader as before (one heap block each, freed one by one), which is
+ * also the build in which a memory checker sees each block.
+ */
+#ifndef MTA_LOAD_ARENA
+#define MTA_LOAD_ARENA 1
+#endif
+
+// Bytes of a chunk after its header. With the header and the heap's own, a 512-byte block on
+// the ESP32. A request larger than this gets a chunk of its own.
+#ifndef MTA_ARENA_CHUNK_SIZE
+#define MTA_ARENA_CHUNK_SIZE 500
+#endif
+
+typedef struct mta_arena_chunk {
+    struct mta_arena_chunk* next;
+    uint16_t size; // bytes after the header that can be handed out (0: a chunk of its own)
+    uint16_t used;
+} mta_arena_chunk_t;
+
+typedef struct mta_arena {
+    mta_arena_chunk_t* chunks; // the chunk in use first
+} mta_arena_t;
+
+/** Zeroed memory, aligned to `align` (a power of two, at most sizeof(void*)). NULL if none. */
+void* mta_arena_alloc(mta_arena_t* arena, size_t size, size_t align);
+void mta_arena_free(mta_arena_t* arena);
+
+/**
  * @brief Interned string pool. Ids are indices; id 0 is always "".
  */
 typedef struct mta_string_pool {
     char** strings;
     uint16_t count;
     uint16_t capacity;
+    // While a plugin loads, `arena` is set and the texts of new strings are taken from it; the
+    // first `fixed` strings are such texts, which the pool does not free.
+    uint16_t fixed;
+    mta_arena_t* arena;
 } mta_string_pool_t;
 
 /**
@@ -267,6 +307,7 @@ struct mta_plugin {
     cJSON* config;
     mta_config_schema_t* config_schema;
     const char* display_name_str; // text of display_name, set at load (see mta_match_t)
+    mta_arena_t arena;            // what the loader allocated (unused if MTA_LOAD_ARENA is 0)
 };
 
 struct mta_scope {
@@ -355,7 +396,9 @@ void mta_dump_scope(mta_plugin_t* plugin, mta_scope_t* scope, const char* label)
 
 // Plugin lifecycle / parsing
 void mta_plugin_init(mta_plugin_t* plugin);
+#if !MTA_LOAD_ARENA
 void mta_free_action(mta_action_t* action);
+#endif
 void mta_load_variables(mta_plugin_t* plugin, cJSON* vars);
 void mta_parse_callable_body(
     mta_plugin_t* plugin,

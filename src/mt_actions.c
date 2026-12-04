@@ -41,6 +41,7 @@ void mta_plugin_init(mta_plugin_t* plugin) {
     plugin->match = NULL;
     plugin->reserved = NULL;
     plugin->globals = NULL;
+    plugin->arena.chunks = NULL;
 
 #if MTA_HAS_RTOS
     plugin->lock = xSemaphoreCreateMutex();
@@ -49,6 +50,7 @@ void mta_plugin_init(mta_plugin_t* plugin) {
 #endif
 }
 
+#if !MTA_LOAD_ARENA
 static void free_var_list(mta_var_def_t* var) {
     while (var != NULL) {
         mta_var_def_t* next = var->next;
@@ -66,10 +68,16 @@ static void free_action_list(mta_action_t* actions, uint16_t count) {
 
     free(actions);
 }
+#endif
 
 void mta_plugin_free(mta_plugin_t* plugin) {
     if (plugin == NULL) return;
 
+#if MTA_LOAD_ARENA
+    // The events and functions, their actions and variables, the match and the texts are in
+    // the load arena.
+    mta_arena_free(&plugin->arena);
+#else
     if (plugin->events != NULL) {
         for (uint16_t i = 0; i < plugin->event_count; i++) {
             mta_event_def_t* evt = &plugin->events[i];
@@ -92,6 +100,13 @@ void mta_plugin_free(mta_plugin_t* plugin) {
         free(plugin->functions);
     }
 
+    free(plugin->match);
+    free(plugin->name);
+    free(plugin->type);
+    free(plugin->description);
+    free_var_list(plugin->globals);
+#endif
+
     mta_hash_table_free(&plugin->event_index);
     mta_hash_table_free(&plugin->function_index);
     mta_string_pool_free(&plugin->strings);
@@ -112,18 +127,12 @@ void mta_plugin_free(mta_plugin_t* plugin) {
     plugin->pending_count = 0;
 #endif
 
-    free(plugin->match);
-    free(plugin->name);
-    free(plugin->type);
-    free(plugin->description);
-
     if (plugin->permissions != NULL) cJSON_Delete(plugin->permissions);
     if (plugin->config != NULL) cJSON_Delete(plugin->config);
     mta_config_schema_free(plugin->config_schema);
-
-    free_var_list(plugin->globals);
 }
 
+#if !MTA_LOAD_ARENA
 void mta_free_action(mta_action_t* action) {
     if (action == NULL) return;
 
@@ -144,6 +153,7 @@ void mta_free_action(mta_action_t* action) {
         action->args = NULL;
     }
 }
+#endif
 
 void mta_init_builtins(void) {
     // Runs once at startup, before any task can dispatch to driver instances.

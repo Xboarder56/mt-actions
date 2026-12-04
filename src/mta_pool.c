@@ -7,13 +7,16 @@ void mta_string_pool_init(mta_string_pool_t* pool) {
     pool->strings = NULL;
     pool->count = 0;
     pool->capacity = 0;
+    pool->fixed = 0;
+    pool->arena = NULL;
 }
 
 void mta_string_pool_free(mta_string_pool_t* pool) {
     if (pool == NULL) return;
 
     if (pool->strings != NULL) {
-        for (uint16_t i = 0; i < pool->count; i++) {
+        // The first `fixed` texts belong to the load arena.
+        for (uint16_t i = pool->fixed; i < pool->count; i++) {
             free(pool->strings[i]);
         }
 
@@ -23,17 +26,20 @@ void mta_string_pool_free(mta_string_pool_t* pool) {
     pool->strings = NULL;
     pool->count = 0;
     pool->capacity = 0;
+    pool->fixed = 0;
+    pool->arena = NULL;
 }
 
 void mta_string_pool_truncate(mta_string_pool_t* pool, uint16_t count) {
     if (pool == NULL || count >= pool->count) return;
 
     for (uint16_t i = count; i < pool->count; i++) {
-        free(pool->strings[i]);
+        if (i >= pool->fixed) free(pool->strings[i]);
         pool->strings[i] = NULL;
     }
 
     pool->count = count;
+    if (pool->fixed > count) pool->fixed = count;
 }
 
 const char* mta_string_get(mta_string_pool_t* pool, uint16_t id) {
@@ -56,12 +62,16 @@ uint16_t mta_string_intern(mta_string_pool_t* pool, const char* str) {
         pool->capacity = capacity;
     }
 
-    char* copy = malloc(strlen(str) + 1);
+    // From the load arena while the plugin loads, as long as every string before is from it.
+    bool fixed = pool->arena != NULL && pool->fixed == pool->count;
+    size_t size = strlen(str) + 1;
+    char* copy = fixed ? mta_arena_alloc(pool->arena, size, 1) : malloc(size);
     if (copy == NULL) return pool->count;
-    strcpy(copy, str);
+    memcpy(copy, str, size);
 
     uint16_t id = pool->count;
     pool->strings[id] = copy;
     pool->count++;
+    if (fixed) pool->fixed = pool->count;
     return id;
 }

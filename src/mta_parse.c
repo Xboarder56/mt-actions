@@ -8,6 +8,37 @@
 
 static const char* TAG __attribute__((unused)) = "mt-actions:parse";
 
+// What the loader takes from the arena needs no more than a pointer's alignment.
+_Static_assert(_Alignof(mta_action_t) <= sizeof(void*), "mta_action_t alignment");
+_Static_assert(_Alignof(mta_condition_t) <= sizeof(void*), "mta_condition_t alignment");
+_Static_assert(_Alignof(mta_arg_t) <= sizeof(void*), "mta_arg_t alignment");
+_Static_assert(_Alignof(mta_var_def_t) <= sizeof(void*), "mta_var_def_t alignment");
+_Static_assert(_Alignof(mta_event_def_t) <= sizeof(void*), "mta_event_def_t alignment");
+_Static_assert(_Alignof(mta_function_def_t) <= sizeof(void*), "mta_function_def_t alignment");
+_Static_assert(_Alignof(mta_match_t) <= sizeof(void*), "mta_match_t alignment");
+
+/** Zeroed memory that lives as long as the plugin: from its load arena, or the heap without. */
+static void* load_alloc(mta_plugin_t* plugin, size_t size) {
+#if MTA_LOAD_ARENA
+    return mta_arena_alloc(&plugin->arena, size, sizeof(void*));
+#else
+    (void)plugin;
+    return calloc(1, size);
+#endif
+}
+
+static char* load_strdup(mta_plugin_t* plugin, const char* text) {
+#if MTA_LOAD_ARENA
+    size_t size = strlen(text) + 1;
+    char* copy = mta_arena_alloc(&plugin->arena, size, 1);
+    if (copy != NULL) memcpy(copy, text, size);
+    return copy;
+#else
+    (void)plugin;
+    return strdup(text);
+#endif
+}
+
 /**
  * Append variable declarations to plugin->globals.
  *
@@ -23,7 +54,8 @@ void mta_load_variables(mta_plugin_t* plugin, cJSON* vars) {
         for (cJSON* item = vars->child; item != NULL; item = item->next) {
             if (!cJSON_IsString(item) || item->valuestring == NULL) continue;
 
-            mta_var_def_t* var = malloc(sizeof(mta_var_def_t) + strlen(item->valuestring) + 1);
+            mta_var_def_t* var =
+                load_alloc(plugin, sizeof(mta_var_def_t) + strlen(item->valuestring) + 1);
             if (var == NULL) return;
 
             strcpy(var->name, item->valuestring);
@@ -44,7 +76,8 @@ void mta_load_variables(mta_plugin_t* plugin, cJSON* vars) {
         for (cJSON* item = vars->child; item != NULL; item = item->next) {
             if (item->string == NULL) continue;
 
-            mta_var_def_t* var = malloc(sizeof(mta_var_def_t) + strlen(item->string) + 1);
+            mta_var_def_t* var =
+                load_alloc(plugin, sizeof(mta_var_def_t) + strlen(item->string) + 1);
             if (var == NULL) return;
 
             strcpy(var->name, item->string);
@@ -78,7 +111,7 @@ void mta_load_variables(mta_plugin_t* plugin, cJSON* vars) {
 }
 
 static mta_match_t* load_match(mta_plugin_t* plugin, cJSON* json) {
-    mta_match_t* match = calloc(1, sizeof(mta_match_t));
+    mta_match_t* match = load_alloc(plugin, sizeof(mta_match_t));
     if (match == NULL) return NULL;
 
     cJSON* item = cJSON_GetObjectItem(json, "pid");
@@ -344,6 +377,11 @@ void mta_load_plugin(mta_plugin_t** out, cJSON* root) {
 
     mta_plugin_init(plugin);
 
+#if MTA_LOAD_ARENA
+    // Until the load is done, the texts of new strings come from the arena.
+    plugin->strings.arena = &plugin->arena;
+#endif
+
     cJSON* item = cJSON_GetObjectItem(root, "display_name");
 
     // String id 0 is always "", so a 0 id means "unset".
@@ -354,13 +392,15 @@ void mta_load_plugin(mta_plugin_t** out, cJSON* root) {
     plugin->display_name = mta_string_intern(&plugin->strings, display_name);
 
     item = cJSON_GetObjectItem(root, "name");
-    if (item != NULL && cJSON_IsString(item)) plugin->name = strdup(item->valuestring);
+    if (item != NULL && cJSON_IsString(item)) plugin->name = load_strdup(plugin, item->valuestring);
 
     item = cJSON_GetObjectItem(root, "type");
-    if (item != NULL && cJSON_IsString(item)) plugin->type = strdup(item->valuestring);
+    if (item != NULL && cJSON_IsString(item)) plugin->type = load_strdup(plugin, item->valuestring);
 
     item = cJSON_GetObjectItem(root, "description");
-    if (item != NULL && cJSON_IsString(item)) plugin->description = strdup(item->valuestring);
+    if (item != NULL && cJSON_IsString(item)) {
+        plugin->description = load_strdup(plugin, item->valuestring);
+    }
 
     item = cJSON_GetObjectItem(root, "permissions");
     if (item != NULL && cJSON_IsArray(item)) plugin->permissions = cJSON_Duplicate(item, 1);
@@ -380,7 +420,7 @@ void mta_load_plugin(mta_plugin_t** out, cJSON* root) {
         for (cJSON* fn = item->child; fn != NULL; fn = fn->next) count++;
 
         if (count != 0) {
-            plugin->functions = calloc(count, sizeof(mta_function_def_t));
+            plugin->functions = load_alloc(plugin, count * sizeof(mta_function_def_t));
 
             if (plugin->functions == NULL) {
                 plugin->function_count = 0;
@@ -417,7 +457,7 @@ void mta_load_plugin(mta_plugin_t** out, cJSON* root) {
         for (cJSON* evt = item->child; evt != NULL; evt = evt->next) count++;
 
         if (count != 0) {
-            plugin->events = calloc(count, sizeof(mta_event_def_t));
+            plugin->events = load_alloc(plugin, count * sizeof(mta_event_def_t));
 
             if (plugin->events == NULL) {
                 plugin->event_count = 0;
@@ -457,6 +497,7 @@ void mta_load_plugin(mta_plugin_t** out, cJSON* root) {
     }
 
     plugin->base_string_count = plugin->strings.count;
+    plugin->strings.arena = NULL;
 
     // No more persistent strings. Their texts never move or get freed before the plugin, unlike
     // the pool's pointer array, which mta_string_intern can realloc while a handler runs. Lookups
@@ -537,7 +578,7 @@ void mta_parse_callable_body(
             int count = cJSON_GetArraySize(args);
 
             if (count >= 1 && count <= 255) {
-                uint16_t* names = calloc(count, sizeof(uint16_t));
+                uint16_t* names = load_alloc(plugin, count * sizeof(uint16_t));
 
                 if (names != NULL) {
                     uint16_t* name = names;
@@ -865,7 +906,7 @@ uint16_t mta_parse_action_list(mta_plugin_t* plugin, mta_action_t** out, cJSON* 
 
     if (count == 0) goto empty;
 
-    mta_action_t* actions = calloc(count, sizeof(mta_action_t));
+    mta_action_t* actions = load_alloc(plugin, count * sizeof(mta_action_t));
     if (actions == NULL) goto empty;
 
     uint16_t index = 0;
@@ -930,7 +971,7 @@ static const char* const COMPARISON_OPS[] = {
 mta_condition_t* mta_parse_condition(mta_plugin_t* plugin, cJSON* json, mta_condition_type_t type) {
     if (plugin == NULL || json == NULL) return NULL;
 
-    mta_condition_t* cond = calloc(1, sizeof(mta_condition_t));
+    mta_condition_t* cond = load_alloc(plugin, sizeof(mta_condition_t));
     if (cond == NULL) return NULL;
 
     cond->type = type;
@@ -977,7 +1018,7 @@ mta_condition_t* mta_parse_condition(mta_plugin_t* plugin, cJSON* json, mta_cond
             }
 
             if (args != NULL && op != NULL) {
-                mta_action_t* action = calloc(1, sizeof(mta_action_t));
+                mta_action_t* action = load_alloc(plugin, sizeof(mta_action_t));
                 cond->all = action;
 
                 if (action != NULL) {
@@ -1045,7 +1086,7 @@ void mta_parse_action_args(mta_plugin_t* plugin, mta_action_t* action, cJSON* js
         uint8_t count = cJSON_GetArraySize(json);
         if (count == 0) goto none;
 
-        action->args = calloc(count, sizeof(mta_arg_t));
+        action->args = load_alloc(plugin, count * sizeof(mta_arg_t));
         if (action->args == NULL) goto empty;
         action->arg_count = count;
 
@@ -1060,7 +1101,7 @@ void mta_parse_action_args(mta_plugin_t* plugin, mta_action_t* action, cJSON* js
 
     if (cJSON_IsObject(json)) goto none;
 
-    action->args = calloc(1, sizeof(mta_arg_t));
+    action->args = load_alloc(plugin, sizeof(mta_arg_t));
     if (action->args == NULL) goto empty;
 
     action->args[0].name = 0;

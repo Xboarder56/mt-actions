@@ -211,11 +211,12 @@ void mta_config_schema_free(mta_config_schema_t* schema);
  * every heap block costs a header and rounding. Space is only ever handed out; mta_plugin_free()
  * frees the chunks.
  *
- * MTA_LOAD_ARENA=0 builds the loader as before (one heap block each, freed one by one), which is
+ * Off unless the build sets MTA_LOAD_ARENA=1: it has been checked on a host only, not yet on a
+ * device. Without it the loader is as before (one heap block each, freed one by one), which is
  * also the build in which a memory checker sees each block.
  */
 #ifndef MTA_LOAD_ARENA
-#define MTA_LOAD_ARENA 1
+#define MTA_LOAD_ARENA 0
 #endif
 
 // Bytes of a chunk after its header. With the header and the heap's own, a 512-byte block on

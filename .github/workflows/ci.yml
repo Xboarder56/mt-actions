@@ -27,11 +27,14 @@ jobs:
       - name: Build test hosts
         run: |
           make -C test CJSON_DIR=/tmp/cjson build/mta_host build/mta_host_rtos
-          make -C test CJSON_DIR=/tmp/cjson fwtest \
+          make -C test CJSON_DIR=/tmp/cjson fwtest fwtest-arena \
             CFLAGS="-std=gnu11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Wno-unused-parameter"
 
       - name: Firmware-only paths (event lock/queue, driver instances, permissions)
         run: test/build/fwtest /tmp/eom-plugins/drivers/lovense/plugin.json
+
+      - name: The same with the load arena (MTA_LOAD_ARENA=1)
+        run: test/build/fwtest_arena /tmp/eom-plugins/drivers/lovense/plugin.json
 
   differential:
     name: Differential test vs official runtime

@@ -17,6 +17,13 @@ build/fwtest: firmware_paths_test.c rtos_shim.h ../src/*.c ../include/*.h
 
 fwtest: build/fwtest
 
+# The same with the load arena (MTA_LOAD_ARENA=1), which is off by default.
+build/fwtest_arena: firmware_paths_test.c rtos_shim.h ../src/*.c ../include/*.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -DMTA_LOAD_ARENA=1 -DMTA_RTOS_SHIM='"rtos_shim.h"' -I. -I../include -I$(CJSON_DIR) ../src/*.c firmware_paths_test.c $(CJSON_DIR)/cJSON.c -lpthread -o $@
+
+fwtest-arena: build/fwtest_arena
+
 # mta_host with the RTOS event lock/queue enabled (pthread shim), for firmware-faithful replays.
 build/mta_host_rtos: mta_host.c rtos_shim.h ../src/*.c ../include/*.h
 	mkdir -p build

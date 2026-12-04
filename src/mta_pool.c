@@ -9,6 +9,7 @@ void mta_string_pool_init(mta_string_pool_t* pool) {
     pool->capacity = 0;
     pool->fixed = 0;
     pool->arena = NULL;
+    pool->failed = false;
 }
 
 void mta_string_pool_free(mta_string_pool_t* pool) {
@@ -28,6 +29,7 @@ void mta_string_pool_free(mta_string_pool_t* pool) {
     pool->capacity = 0;
     pool->fixed = 0;
     pool->arena = NULL;
+    pool->failed = false;
 }
 
 void mta_string_pool_truncate(mta_string_pool_t* pool, uint16_t count) {
@@ -57,7 +59,11 @@ uint16_t mta_string_intern(mta_string_pool_t* pool, const char* str) {
     if (pool->count == pool->capacity) {
         uint16_t capacity = pool->count + 8;
         char** strings = realloc(pool->strings, capacity * sizeof(char*));
-        if (strings == NULL) return pool->count;
+        if (strings == NULL) {
+            pool->failed = true;
+            return pool->count;
+        }
+
         pool->strings = strings;
         pool->capacity = capacity;
     }
@@ -66,7 +72,11 @@ uint16_t mta_string_intern(mta_string_pool_t* pool, const char* str) {
     bool fixed = pool->arena != NULL && pool->fixed == pool->count;
     size_t size = strlen(str) + 1;
     char* copy = fixed ? mta_arena_alloc(pool->arena, size, 1) : malloc(size);
-    if (copy == NULL) return pool->count;
+    if (copy == NULL) {
+        pool->failed = true;
+        return pool->count;
+    }
+
     memcpy(copy, str, size);
 
     uint16_t id = pool->count;

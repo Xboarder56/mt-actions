@@ -33,7 +33,7 @@ void mta_plugin_init(mta_plugin_t* plugin) {
     mta_string_pool_init(&plugin->strings);
 
     plugin->strings.strings = calloc(8, sizeof(char*));
-    plugin->strings.capacity = 8;
+    plugin->strings.capacity = plugin->strings.strings != NULL ? 8 : 0;
 
     plugin->base_string_count = 0;
     plugin->display_name = 0;
@@ -42,6 +42,7 @@ void mta_plugin_init(mta_plugin_t* plugin) {
     plugin->reserved = NULL;
     plugin->globals = NULL;
     plugin->arena.chunks = NULL;
+    plugin->load_failed = false;
 
 #if MTA_HAS_RTOS
     plugin->lock = xSemaphoreCreateMutex();

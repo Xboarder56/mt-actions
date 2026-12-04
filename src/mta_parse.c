@@ -20,11 +20,13 @@ _Static_assert(_Alignof(mta_match_t) <= sizeof(void*), "mta_match_t alignment");
 /** Zeroed memory that lives as long as the plugin: from its load arena, or the heap without. */
 static void* load_alloc(mta_plugin_t* plugin, size_t size) {
 #if MTA_LOAD_ARENA
-    return mta_arena_alloc(&plugin->arena, size, sizeof(void*));
+    void* memory = mta_arena_alloc(&plugin->arena, size, sizeof(void*));
 #else
-    (void)plugin;
-    return calloc(1, size);
+    void* memory = calloc(1, size);
 #endif
+
+    if (memory == NULL) plugin->load_failed = true;
+    return memory;
 }
 
 static char* load_strdup(mta_plugin_t* plugin, const char* text) {
@@ -32,11 +34,25 @@ static char* load_strdup(mta_plugin_t* plugin, const char* text) {
     size_t size = strlen(text) + 1;
     char* copy = mta_arena_alloc(&plugin->arena, size, 1);
     if (copy != NULL) memcpy(copy, text, size);
-    return copy;
 #else
-    (void)plugin;
-    return strdup(text);
+    char* copy = strdup(text);
 #endif
+
+    if (copy == NULL) plugin->load_failed = true;
+    return copy;
+}
+
+/**
+ * True if memory ran out while the plugin loaded. What is there then has parts missing, and a
+ * string that could not be kept has the id of the next one, so that a name can mean another
+ * function. The loader gives no plugin rather than that one.
+ */
+static bool load_incomplete(const mta_plugin_t* plugin) {
+#if MTA_HAS_RTOS
+    if (plugin->lock == NULL) return true;
+#endif
+
+    return plugin->load_failed || plugin->strings.failed;
 }
 
 /**
@@ -170,10 +186,10 @@ static const char* schema_text(const char* text, bool fill, char** at, size_t* s
 
 /**
  * Reads one member of the "config" object into `field`. Without `fill` nothing is kept: only
- * the size of its texts is added to *size.
+ * the size of its texts is added to *size. Sets *failed if a default could not be copied.
  */
 static void load_config_field(
-    mta_config_field_t* field, cJSON* json, bool fill, char** at, size_t* size
+    mta_config_field_t* field, cJSON* json, bool fill, char** at, size_t* size, bool* failed
 ) {
     memset(field, 0, sizeof(*field));
     field->key = schema_text(json->string, fill, at, size);
@@ -242,24 +258,33 @@ static void load_config_field(
         field->def.s = schema_text(item->valuestring, fill, at, size);
     } else if (fill) {
         field->def.json = cJSON_Duplicate(item, 1);
-        if (field->def.json != NULL) field->def_kind = MTA_CONFIG_DEFAULT_JSON;
+
+        if (field->def.json != NULL) {
+            field->def_kind = MTA_CONFIG_DEFAULT_JSON;
+        } else {
+            *failed = true;
+        }
     }
 }
 
-static mta_config_schema_t* load_config_schema(cJSON* object) {
+static mta_config_schema_t* load_config_schema(cJSON* object, bool* failed) {
     uint32_t count = 0;
     size_t text_size = 0;
     mta_config_field_t scratch;
 
     for (cJSON* json = object->child; json != NULL; json = json->next) {
         if (json->string == NULL) continue;
-        load_config_field(&scratch, json, false, NULL, &text_size);
+        load_config_field(&scratch, json, false, NULL, &text_size, failed);
         count++;
     }
 
     size_t fields_size = sizeof(mta_config_schema_t) + (size_t)count * sizeof(mta_config_field_t);
     mta_config_schema_t* schema = malloc(fields_size + text_size);
-    if (schema == NULL) return NULL;
+
+    if (schema == NULL) {
+        *failed = true;
+        return NULL;
+    }
 
     schema->field_count = count;
     schema->has_member = object->child != NULL;
@@ -270,7 +295,7 @@ static mta_config_schema_t* load_config_schema(cJSON* object) {
 
     for (cJSON* json = object->child; json != NULL; json = json->next) {
         if (json->string == NULL) continue;
-        load_config_field(&schema->fields[index++], json, true, &at, &filled);
+        load_config_field(&schema->fields[index++], json, true, &at, &filled, failed);
     }
 
     return schema;
@@ -316,10 +341,16 @@ static cJSON* config_default_item(const mta_config_field_t* field) {
     return item;
 }
 
-static void config_add_default(cJSON* config, const mta_config_field_t* field) {
+/** False if the field has a default and it could not be added. */
+static bool config_add_default(cJSON* config, const mta_config_field_t* field) {
+    if (field->def_kind == MTA_CONFIG_DEFAULT_NONE) return true;
+
     cJSON* item = config_default_item(field);
-    if (item == NULL) return;
-    if (!cJSON_AddItemToObject(config, field->key, item)) cJSON_Delete(item);
+    if (item == NULL) return false;
+    if (cJSON_AddItemToObject(config, field->key, item)) return true;
+
+    cJSON_Delete(item);
+    return false;
 }
 
 // What the settings list shows as the default: the "default" member if it has the field's type.
@@ -369,9 +400,70 @@ static const mta_config_field_t* config_find_field(
     return NULL;
 }
 
+/**
+ * Sets plugin->config: the user's values (may be NULL) on top of the schema's defaults. False if
+ * memory ran out, in which case values are missing.
+ */
+static bool config_build(mta_plugin_t* plugin, cJSON* user_config) {
+    if (plugin->config != NULL) {
+        cJSON_Delete(plugin->config);
+        plugin->config = NULL;
+    }
+
+    const mta_config_schema_t* schema = plugin->config_schema;
+    cJSON* config = cJSON_CreateObject();
+    if (config == NULL) return false;
+
+    if (schema == NULL) {
+        // No schema: take the user config verbatim.
+        if (user_config != NULL) {
+            cJSON_Delete(config);
+            config = cJSON_Duplicate(user_config, 1);
+        }
+
+        plugin->config = config;
+        return config != NULL;
+    }
+
+    bool complete = true;
+
+    for (uint32_t i = 0; i < schema->field_count; i++) {
+        const mta_config_field_t* field = &schema->fields[i];
+        if (field->type == MTA_CONFIG_FIELD_UNTYPED) continue;
+
+        const char* key = field->key;
+        cJSON* value = user_config ? cJSON_GetObjectItem(user_config, key) : NULL;
+        bool added;
+
+        if (value == NULL) {
+            added = config_add_default(config, field);
+        } else if (field->type == MTA_CONFIG_FIELD_BOOL && cJSON_IsBool(value)) {
+            added = cJSON_AddBoolToObject(config, key, cJSON_IsTrue(value)) != NULL;
+        } else if (field->type == MTA_CONFIG_FIELD_INT && cJSON_IsNumber(value)) {
+            added = cJSON_AddNumberToObject(config, key, (double)value->valueint) != NULL;
+        } else if (field->type == MTA_CONFIG_FIELD_STRING && cJSON_IsString(value)) {
+            added = cJSON_AddStringToObject(config, key, value->valuestring) != NULL;
+        } else {
+            added = config_add_default(config, field);
+        }
+
+        if (!added) complete = false;
+    }
+
+    plugin->config = config;
+    return complete;
+}
+
+static void load_abandon(mta_plugin_t* plugin) {
+    MTA_LOGW(TAG, "Out of memory while loading plugin '%s'", plugin->name ? plugin->name : "?");
+    mta_plugin_free(plugin);
+    free(plugin);
+}
+
 void mta_load_plugin(mta_plugin_t** out, cJSON* root) {
     if (out == NULL || root == NULL) return;
 
+    *out = NULL;
     mta_plugin_t* plugin = calloc(1, sizeof(mta_plugin_t));
     if (plugin == NULL) return;
 
@@ -403,10 +495,15 @@ void mta_load_plugin(mta_plugin_t** out, cJSON* root) {
     }
 
     item = cJSON_GetObjectItem(root, "permissions");
-    if (item != NULL && cJSON_IsArray(item)) plugin->permissions = cJSON_Duplicate(item, 1);
+    if (item != NULL && cJSON_IsArray(item)) {
+        plugin->permissions = cJSON_Duplicate(item, 1);
+        if (plugin->permissions == NULL) plugin->load_failed = true;
+    }
 
     item = cJSON_GetObjectItem(root, "config");
-    if (item != NULL && cJSON_IsObject(item)) plugin->config_schema = load_config_schema(item);
+    if (item != NULL && cJSON_IsObject(item)) {
+        plugin->config_schema = load_config_schema(item, &plugin->load_failed);
+    }
 
     item = cJSON_GetObjectItem(root, "match");
     if (item != NULL) {
@@ -499,6 +596,11 @@ void mta_load_plugin(mta_plugin_t** out, cJSON* root) {
     plugin->base_string_count = plugin->strings.count;
     plugin->strings.arena = NULL;
 
+    if (load_incomplete(plugin)) {
+        load_abandon(plugin);
+        return;
+    }
+
     // No more persistent strings. Their texts never move or get freed before the plugin, unlike
     // the pool's pointer array, which mta_string_intern can realloc while a handler runs. Lookups
     // made without the plugin lock (event names, BLE match, display name) use these texts.
@@ -545,7 +647,10 @@ void mta_load_plugin(mta_plugin_t** out, cJSON* root) {
         }
     }
 
-    if (plugin->config_schema != NULL) mta_plugin_set_config(plugin, NULL);
+    if (plugin->config_schema != NULL && !config_build(plugin, NULL)) {
+        load_abandon(plugin);
+        return;
+    }
 
     *out = plugin;
 }
@@ -632,52 +737,7 @@ void mta_parse_callable_body(
 
 void mta_plugin_set_config(mta_plugin_t* plugin, cJSON* user_config) {
     if (plugin == NULL) return;
-
-    if (plugin->config != NULL) {
-        cJSON_Delete(plugin->config);
-        plugin->config = NULL;
-    }
-
-    const mta_config_schema_t* schema = plugin->config_schema;
-    cJSON* config = cJSON_CreateObject();
-    if (config == NULL) return;
-
-    if (schema == NULL) {
-        // No schema: take the user config verbatim.
-        if (user_config != NULL) {
-            cJSON_Delete(config);
-            config = cJSON_Duplicate(user_config, 1);
-        }
-
-        plugin->config = config;
-        return;
-    }
-
-    for (uint32_t i = 0; i < schema->field_count; i++) {
-        const mta_config_field_t* field = &schema->fields[i];
-        if (field->type == MTA_CONFIG_FIELD_UNTYPED) continue;
-
-        const char* key = field->key;
-        cJSON* value = user_config ? cJSON_GetObjectItem(user_config, key) : NULL;
-
-        if (value != NULL) {
-            if (field->type == MTA_CONFIG_FIELD_BOOL && cJSON_IsBool(value)) {
-                cJSON_AddBoolToObject(config, key, cJSON_IsTrue(value));
-            } else if (field->type == MTA_CONFIG_FIELD_INT && cJSON_IsNumber(value)) {
-                cJSON_AddNumberToObject(config, key, (double)value->valueint);
-            } else if (field->type == MTA_CONFIG_FIELD_STRING && cJSON_IsString(value)) {
-                cJSON_AddStringToObject(config, key, value->valuestring);
-            } else {
-                config_add_default(config, field);
-            }
-
-            continue;
-        }
-
-        config_add_default(config, field);
-    }
-
-    plugin->config = config;
+    (void)config_build(plugin, user_config);
 }
 
 const char* mta_plugin_get_name(mta_plugin_t* plugin) {

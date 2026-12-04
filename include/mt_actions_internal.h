@@ -248,6 +248,8 @@ typedef struct mta_string_pool {
     // While a plugin loads, `arena` is set and the texts of new strings are taken from it; the
     // first `fixed` strings are such texts, which the pool does not free.
     uint16_t fixed;
+    // A string could not be kept for lack of memory: its caller got the id of the next string.
+    bool failed;
     mta_arena_t* arena;
 } mta_string_pool_t;
 
@@ -299,6 +301,7 @@ struct mta_plugin {
     mta_pending_event_t* pending;                            // +0x40
     uint8_t pending_count;
 #endif
+    bool load_failed;               // the loader could not get memory for some part
     mta_var_def_t* globals;         // +0x164 (+0x3c without RTOS)
     char* name;
     char* type;

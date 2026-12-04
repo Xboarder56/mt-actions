@@ -470,7 +470,11 @@ static bool config_build(mta_plugin_t* plugin, cJSON* user_config) {
 }
 
 static void load_abandon(mta_plugin_t* plugin) {
-    MTA_LOGW(TAG, "Out of memory while loading plugin '%s'", plugin->name ? plugin->name : "?");
+    MTA_LOGW(
+        TAG,
+        "Plugin '%s' not loaded: out of memory or over a limit",
+        plugin->name ? plugin->name : "?"
+    );
     mta_plugin_free(plugin);
     free(plugin);
 }
@@ -528,10 +532,13 @@ void mta_load_plugin(mta_plugin_t** out, cJSON* root) {
 
     item = cJSON_GetObjectItem(root, "functions");
     if (item != NULL && cJSON_IsObject(item)) {
-        uint16_t count = 0;
+        size_t count = 0;
         for (cJSON* fn = item->child; fn != NULL; fn = fn->next) count++;
 
-        if (count != 0) {
+        if (count > UINT16_MAX) {
+            MTA_LOGW(TAG, "%u functions, at most %u", (unsigned)count, UINT16_MAX);
+            plugin->load_failed = true;
+        } else if (count != 0) {
             plugin->functions = load_alloc(plugin, count * sizeof(mta_function_def_t));
 
             if (plugin->functions == NULL) {
@@ -565,10 +572,13 @@ void mta_load_plugin(mta_plugin_t** out, cJSON* root) {
 
     item = cJSON_GetObjectItem(root, "events");
     if (item != NULL && cJSON_IsObject(item)) {
-        uint16_t count = 0;
+        size_t count = 0;
         for (cJSON* evt = item->child; evt != NULL; evt = evt->next) count++;
 
-        if (count != 0) {
+        if (count > UINT16_MAX) {
+            MTA_LOGW(TAG, "%u events, at most %u", (unsigned)count, UINT16_MAX);
+            plugin->load_failed = true;
+        } else if (count != 0) {
             plugin->events = load_alloc(plugin, count * sizeof(mta_event_def_t));
 
             if (plugin->events == NULL) {
@@ -967,13 +977,11 @@ static void parse_action(
  * object whose keys are called in order ({"fn": args, ...}).
  */
 uint16_t mta_parse_action_list(mta_plugin_t* plugin, mta_action_t** out, cJSON* json) {
-    uint16_t count = 0;
+    size_t count = 0;
 
     if (plugin == NULL || json == NULL) goto empty;
 
-    if (cJSON_IsArray(json)) {
-        count = cJSON_GetArraySize(json);
-    } else if (cJSON_IsObject(json)) {
+    if (cJSON_IsArray(json) || cJSON_IsObject(json)) {
         for (cJSON* item = json->child; item != NULL; item = item->next) count++;
     } else {
         goto empty;
@@ -981,13 +989,20 @@ uint16_t mta_parse_action_list(mta_plugin_t* plugin, mta_action_t** out, cJSON* 
 
     if (count == 0) goto empty;
 
+    // The counts are uint16_t: a longer list is refused, with the plugin.
+    if (count > UINT16_MAX) {
+        MTA_LOGW(TAG, "%u actions in one list, at most %u", (unsigned)count, UINT16_MAX);
+        plugin->load_failed = true;
+        goto empty;
+    }
+
     mta_action_t* actions = load_alloc(plugin, count * sizeof(mta_action_t));
     if (actions == NULL) goto empty;
 
     uint16_t index = 0;
 
     if (cJSON_IsArray(json)) {
-        for (cJSON* item = json->child; item != NULL; item = item->next) {
+        for (cJSON* item = json->child; item != NULL && index < count; item = item->next) {
             if (cJSON_IsString(item)) {
                 mta_raise(
                     plugin,
@@ -1014,7 +1029,7 @@ uint16_t mta_parse_action_list(mta_plugin_t* plugin, mta_action_t** out, cJSON* 
             index++;
         }
     } else if (cJSON_IsObject(json)) {
-        for (cJSON* item = json->child; item != NULL; item = item->next) {
+        for (cJSON* item = json->child; item != NULL && index < count; item = item->next) {
             if (item->string == NULL) continue;
 
             mta_action_t* action = &actions[index];
@@ -1158,15 +1173,22 @@ void mta_parse_action_args(mta_plugin_t* plugin, mta_action_t* action, cJSON* js
     if (plugin == NULL || action == NULL || json == NULL) goto none;
 
     if (cJSON_IsArray(json)) {
-        uint8_t count = cJSON_GetArraySize(json);
-        if (count == 0) goto none;
+        int count = cJSON_GetArraySize(json);
+        if (count <= 0) goto none;
 
-        action->args = load_alloc(plugin, count * sizeof(mta_arg_t));
+        // arg_count is a uint8_t: a longer list is not cut short but refused, with the plugin.
+        if (count > UINT8_MAX) {
+            MTA_LOGW(TAG, "%d arguments in one call, at most %d", count, UINT8_MAX);
+            plugin->load_failed = true;
+            goto none;
+        }
+
+        action->args = load_alloc(plugin, (size_t)count * sizeof(mta_arg_t));
         if (action->args == NULL) goto empty;
-        action->arg_count = count;
+        action->arg_count = (uint8_t)count;
 
-        uint8_t i = 0;
-        for (cJSON* item = json->child; item != NULL; item = item->next, i++) {
+        int i = 0;
+        for (cJSON* item = json->child; item != NULL && i < count; item = item->next, i++) {
             action->args[i].name = 0;
             parse_literal(plugin, &action->args[i], item);
         }

@@ -952,6 +952,29 @@ static void test_free_drops_queued_pins(void) {
     mta_driver_instance_destroy(inst);
 }
 
+// A call with more arguments than arg_count (uint8_t) holds is refused with its plugin, not
+// cut short or written past its allocation (the count used to wrap to count % 256).
+static void test_too_many_args(void) {
+    printf("too many args\n");
+    for (int n = 255; n <= 300; n += 45) {
+        char* json = malloc(64 + n * 4);
+        char* at = json + sprintf(json, "{\"name\":\"x\",\"events\":{\"tick\":[{\"log\":[");
+        for (int i = 0; i < n; i++) at += sprintf(at, i ? ",%d" : "%d", i % 10);
+        sprintf(at, "]}]}}");
+        mta_plugin_t* p = load(json);
+        free(json);
+        if (n <= 255) {
+            CHECK(p != NULL && p->events[0].actions[0].arg_count == n, "%d args load", n);
+        } else {
+            CHECK(p == NULL, "%d args refused", n);
+        }
+        if (p != NULL) {
+            mta_plugin_free(p);
+            free(p);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s <lovense plugin.json>\n", argv[0]);
@@ -987,6 +1010,7 @@ int main(int argc, char** argv) {
     test_driver_instances(argv[1]);
     test_instance_lifetime();
     test_free_drops_queued_pins();
+    test_too_many_args();
 
     printf("%d/%d checks passed\n", _checks - _fails, _checks);
     return _fails ? 1 : 0;

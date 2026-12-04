@@ -32,6 +32,40 @@ v1.3.3 here adds those doc comments to `src/mta_builtins.c`. It also adds a `--c
 `scripts/gen_plugin_api.py` that generates the core descriptor, byte-identical to the published
 `api/core/1.3.3.json`. The compiled code is identical to v1.3.2.
 
+## How this fork differs from Maus-Tec's mt-actions
+
+Tags `v1.3.2` and `v1.3.3` are faithful reconstructions: same behaviour, same compiled logic as
+Maus-Tec's releases. Everything after them is this fork's own work, tagged **`v1.3.3-xb.N`**
+(`xb` = this fork; `N` counts its releases on top of upstream 1.3.3). `MTA_VERSION` stays
+`1.3.3`, because it names the plugin language and core API, which have not changed.
+See [CHANGELOG.md](CHANGELOG.md) for each change.
+
+**What stays the same**
+
+* The plugin language, every builtin, the core API descriptor and the public header
+  (`include/mt_actions.h`, comments only). Plugins built for Maus-Tec's runtime run unchanged.
+* For any plugin that loads, behaviour is identical to the official runtime. CI replays every
+  eom-plugins plugin and the edge-case suites against `@maustec/mt-runtimes` and diffs the full
+  traces.
+* Maus-Tec's own firmware builds against this fork without changes (checked with firmware
+  `v2.1.0-rc.1` in CI and with `main` at `ff599b6`). The load arena is off unless a build asks for it.
+
+**Where it deliberately differs**
+
+| Area | Maus-Tec 1.3.3 | This fork |
+| --- | --- | --- |
+| Out of memory while loading | Loading carries on and can return a plugin with parts missing; a lost string takes the next string's id, so a name can point at the wrong function | The plugin is not loaded at all (`*out` is NULL, the firmware logs "Failed to load plugin") |
+| A call with more than 255 arguments, or a list over 65,535 entries | The count wraps, a short array is allocated and written past its end (heap overflow) | The plugin is refused at load |
+| Settings schema with inconsistent text sizes | Not applicable (kept as a cJSON copy) | Compact block, bounded and cross-checked; a mismatch refuses the load |
+| String arguments of an event queued from inside a handler | Can name nothing, or a later string, by the time the event runs | Copied with the entry; the handler sees the string that was passed |
+| BLE driver instances used from several tasks | Unguarded list; a disconnect can free an instance another task is using | List locked, instances pinned while in use; destroy waits for the last user, and a freed plugin releases its queued entries' pins |
+| BLE match names, display name, event names | Read through the string pool, which can move while a handler runs | Cached at load |
+| Memory per loaded plugin | Re-entrant event queue inline (about 320 B); settings schema as a cJSON copy (about 350 to 450 B per field); one heap block per part | Queue made on first use; schema in one compact block (28 B per field plus its texts); optional load arena (`-DMTA_LOAD_ARENA=1`) with 500-byte chunks. Smart-lock 0.2.0: 27.0 KB to 21.2 KB loaded with the arena (23.8 KB without) |
+
+The internal structures in `include/mt_actions_internal.h` differ from the shipped build. The
+firmware only uses the public header, so this matters only to code that reaches into those
+structures.
+
 ## Status
 
 | Check | Result |
@@ -39,7 +73,7 @@ v1.3.3 here adds those doc comments to `src/mta_builtins.c`. It also adds a `--c
 | Firmware `v2.1.0-rc.1` builds with this library | Yes |
 | Behavior vs official runtime, all 10 eom-plugins (20 scenarios) | Identical traces |
 | Behavior vs official runtime, edge-case suites (~230k trace lines) | Identical* |
-| Firmware-only paths (event lock / re-entrant queue, driver instances and their lifetime, permissions, settings schema, load arena) | 127/127 host tests; 129/129 with `MTA_LOAD_ARENA=1` (`make -C test fwtest-arena`) |
+| Firmware-only paths (event lock / re-entrant queue, driver instances and their lifetime, permissions, settings schema, load arena, load limits) | 134/134 host tests; 136/136 with `MTA_LOAD_ARENA=1` (`make -C test fwtest-arena`) |
 | Machine code vs official image (98 functions) | 45 identical, ~82% mean similarity |
 | Generated `plugin-api.json` vs published `api/edge-o-matic/eom3k/2.1.0-rc.1.json` | Byte-identical |
 | Generated core descriptor (`gen_plugin_api.py --core`) vs published `api/core/1.3.3.json` | Byte-identical |
@@ -97,9 +131,11 @@ git submodule update --init --recursive --remote lib/mt-actions
 git submodule update --init --recursive        # the other submodules are still upstream
 ```
 
-(To pin a release instead of tracking `main`, run `git -C lib/mt-actions checkout v1.3.3` and
+(To pin a release instead of tracking `main`, run `git -C lib/mt-actions checkout <tag>` and
 commit the submodule change in your firmware fork. `v1.3.2` is what the `v2.1.0-rc.1` tag itself
-pins. It compiles to the same code.)
+pins, and `v1.3.3` compiles to the same code; both match Maus-Tec's runtime exactly. `main` and the
+`v1.3.3-xb.N` tags carry this fork's fixes, described in
+[How this fork differs](#how-this-fork-differs-from-maus-tecs-mt-actions).)
 
 ### 3. Build
 

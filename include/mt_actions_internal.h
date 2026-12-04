@@ -152,6 +152,57 @@ typedef struct mta_match {
 } mta_match_t;
 
 /**
+ * @brief The plugin's settings schema (its "config" object), read once at load.
+ *
+ * One block holds the fields and, after them, their texts. A cJSON copy of the object, which
+ * this replaces, took about ten times the memory. Every question the cJSON form answered is
+ * answered the same, down to cJSON_GetObjectItem's first, case-insensitive match.
+ */
+typedef enum mta_config_field_type {
+    MTA_CONFIG_FIELD_UNTYPED = 0, // no string "type": ignored, but its key is still found
+    MTA_CONFIG_FIELD_BOOL = 1,
+    MTA_CONFIG_FIELD_INT = 2,
+    MTA_CONFIG_FIELD_STRING = 3,
+    MTA_CONFIG_FIELD_OTHER = 4,   // a "type" text the runtime does not know
+} mta_config_field_type_t;
+
+typedef enum mta_config_default_kind {
+    MTA_CONFIG_DEFAULT_NONE = 0, // no "default"
+    MTA_CONFIG_DEFAULT_BOOL = 1,
+    MTA_CONFIG_DEFAULT_INT = 2,
+    MTA_CONFIG_DEFAULT_STRING = 3,
+    MTA_CONFIG_DEFAULT_JSON = 4, // anything else (null, 1.5, an array...): kept as cJSON
+} mta_config_default_kind_t;
+
+#define MTA_CONFIG_FIELD_HAS_MIN 0x01
+#define MTA_CONFIG_FIELD_HAS_MAX 0x02
+#define MTA_CONFIG_FIELD_DEFAULT_TRUE 0x04
+
+typedef struct mta_config_field {
+    const char* key;
+    const char* label;       // NULL unless "label" is a string
+    const char* description; // NULL unless "description" is a string
+    union {
+        int32_t i;       // INT: the value. BOOL: the item's valueint
+        const char* s;   // STRING
+        cJSON* json;     // JSON: owned
+    } def;
+    int32_t min;
+    int32_t max;
+    uint8_t type;     // mta_config_field_type_t
+    uint8_t def_kind; // mta_config_default_kind_t
+    uint8_t flags;    // MTA_CONFIG_FIELD_*
+} mta_config_field_t;
+
+typedef struct mta_config_schema {
+    uint32_t field_count;
+    bool has_member; // the JSON object was not empty
+    mta_config_field_t fields[];
+} mta_config_schema_t;
+
+void mta_config_schema_free(mta_config_schema_t* schema);
+
+/**
  * @brief Interned string pool. Ids are indices; id 0 is always "".
  */
 typedef struct mta_string_pool {
@@ -214,7 +265,7 @@ struct mta_plugin {
     char* description;
     cJSON* permissions;
     cJSON* config;
-    cJSON* config_schema;
+    mta_config_schema_t* config_schema;
     const char* display_name_str; // text of display_name, set at load (see mta_match_t)
 };
 

@@ -410,6 +410,122 @@ static void* thread_fire(void* v) {
     return NULL;
 }
 
+// The settings schema ("config") is kept in a compact form, which must answer as the JSON did.
+static char _fields[1024];
+
+static void field_cb(const mta_config_field_info_t* f, void* ud) {
+    char* out = _fields + strlen(_fields);
+    size_t left = sizeof(_fields) - strlen(_fields);
+    int n = snprintf(out, left, "%s/%d/%s/%s/", f->field_name, (int)f->type,
+                     f->label ? f->label : "-", f->description ? f->description : "-");
+    out += n;
+    left -= n;
+    if (f->has_min) n = snprintf(out, left, "%d..", f->min); else n = snprintf(out, left, "..");
+    out += n;
+    left -= n;
+    if (f->has_max) n = snprintf(out, left, "%d/", f->max); else n = snprintf(out, left, "/");
+    out += n;
+    left -= n;
+
+    if (f->type == MTA_CONFIG_TYPE_STRING) {
+        const char* d = f->default_value.value.string_value;
+        const char* c = f->current_value.value.string_value;
+        snprintf(out, left, "%s/%s;", d ? d : "-", c ? c : "-");
+    } else if (f->type == MTA_CONFIG_TYPE_BOOL) {
+        snprintf(out, left, "%d/%d;", f->default_value.value.bool_value,
+                 f->current_value.value.bool_value);
+    } else {
+        snprintf(out, left, "%d/%d;", f->default_value.value.int_value,
+                 f->current_value.value.int_value);
+    }
+}
+
+static char* config_text(mta_plugin_t* p) {
+    cJSON* config = mta_plugin_serialize_config(p);
+    char* text = config ? cJSON_PrintUnformatted(config) : strdup("none");
+    cJSON_Delete(config);
+    return text;
+}
+
+static void test_config_schema(void) {
+    mta_plugin_t* p = load(
+        "{\"name\":\"cfg\",\"type\":\"feature\",\"config\":{"
+        "\"level\":{\"type\":\"int\",\"default\":5,\"min\":0,\"max\":10,\"label\":\"Level\","
+        "\"description\":\"How much\"},"
+        "\"on\":{\"type\":\"bool\",\"default\":true,\"label\":\"On\"},"
+        "\"msg\":{\"type\":\"string\",\"default\":\"hi\"},"
+        "\"ratio\":{\"type\":\"int\",\"default\":1.5,\"min\":2.9},"
+        "\"bare\":{\"type\":\"int\"},"
+        "\"odd\":{\"type\":\"float\",\"default\":[1,2]},"
+        "\"untyped\":{\"default\":3},"
+        "\"wrong\":{\"type\":\"string\",\"default\":7,\"label\":9},"
+        "\"Level\":{\"type\":\"bool\",\"default\":false},"
+        "\"flat\":5}}"
+    );
+
+    CHECK(mta_plugin_has_config_schema(p), "has a schema");
+
+    // Defaults, as given: 1.5 stays 1.5, an unknown type keeps its default, an untyped field
+    // and one that is no object have no value, and a second key of another case is its own.
+    char* text = config_text(p);
+    CHECK(!strcmp(text, "{\"level\":5,\"on\":true,\"msg\":\"hi\",\"ratio\":1.5,\"odd\":[1,2],"
+                        "\"wrong\":7,\"Level\":false}"), "defaults: %s", text);
+    free(text);
+
+    _fields[0] = 0;
+    mta_plugin_iterate_config_fields(p, field_cb, NULL);
+    CHECK(!strcmp(_fields, "level/1/Level/How much/0..10/5/5;on/0/On/-/../1/1;msg/2/-/-/../hi/hi;"
+                           "ratio/1/-/-/2../1/1;bare/1/-/-/../0/0;wrong/2/-/-/../-/-;"
+                           "Level/0/-/-/../0/0;"), "fields: %s", _fields);
+
+    // Values of the user: taken when of the field's type, else the default; unknown keys dropped.
+    cJSON* user = cJSON_Parse("{\"level\":9,\"on\":3,\"msg\":\"yo\",\"bare\":2,\"odd\":1,"
+                              "\"untyped\":1,\"extra\":1}");
+    mta_plugin_set_config(p, user);
+    cJSON_Delete(user);
+    text = config_text(p);
+    CHECK(!strcmp(text, "{\"level\":9,\"on\":true,\"msg\":\"yo\",\"ratio\":1.5,\"bare\":2,"
+                        "\"odd\":[1,2],\"wrong\":7,\"Level\":false}"), "user values: %s", text);
+    free(text);
+
+    // A set value has to be of the type of the first field with that key, in any case.
+    mta_config_value_t value = { .type = MTA_CONFIG_TYPE_BOOL, .value.bool_value = true };
+    CHECK(!mta_plugin_set_config_value(p, "level", &value), "bool refused for the int field");
+    CHECK(!mta_plugin_set_config_value(p, "LEVEL", &value), "the first 'level' field decides");
+    CHECK(mta_plugin_set_config_value(p, "odd", &value), "an unknown type takes any value");
+    CHECK(mta_plugin_set_config_value(p, "untyped", &value), "so does a field without a type");
+    CHECK(mta_plugin_set_config_value(p, "nope", &value), "and a key that is no field");
+    value.type = MTA_CONFIG_TYPE_INT;
+    value.value.int_value = 4;
+    CHECK(mta_plugin_set_config_value(p, "level", &value), "int accepted");
+    CHECK(mta_plugin_set_config_value(p, "bare", &value), "int accepted, no twin key");
+    CHECK(mta_plugin_get_config_value(p, "bare", &value) && value.value.int_value == 4, "and read");
+    mta_plugin_free(p);
+    free(p);
+
+    // An empty schema is a schema: no fields, and an empty set of values rather than none.
+    p = load("{\"name\":\"cfg\",\"type\":\"feature\",\"config\":{}}");
+    text = config_text(p);
+    CHECK(!mta_plugin_has_config_schema(p) && !strcmp(text, "{}"), "empty schema: %s", text);
+    free(text);
+    mta_plugin_free(p);
+    free(p);
+
+    // No schema: no values until some are set, and those are then taken as they are.
+    p = load("{\"name\":\"cfg\",\"type\":\"feature\"}");
+    text = config_text(p);
+    CHECK(!mta_plugin_has_config_schema(p) && !strcmp(text, "none"), "no schema: %s", text);
+    free(text);
+    user = cJSON_Parse("{\"any\":[1]}");
+    mta_plugin_set_config(p, user);
+    cJSON_Delete(user);
+    text = config_text(p);
+    CHECK(!strcmp(text, "{\"any\":[1]}"), "verbatim: %s", text);
+    free(text);
+    mta_plugin_free(p);
+    free(p);
+}
+
 static void test_cross_task_lock(void) {
     printf("cross-task serialization\n");
     mta_plugin_t* p = load("{\"name\":\"lock\",\"events\":{\"slow\":[{\"slow\":[]}]}}");
@@ -755,6 +871,7 @@ int main(int argc, char** argv) {
     test_permissions();
     test_reentrant_queue();
     test_queued_string_args();
+    test_config_schema();
     test_cross_task_lock();
     test_driver_instances(argv[1]);
     test_instance_lifetime();

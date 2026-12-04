@@ -119,7 +119,7 @@ void mta_plugin_free(mta_plugin_t* plugin) {
 
     if (plugin->permissions != NULL) cJSON_Delete(plugin->permissions);
     if (plugin->config != NULL) cJSON_Delete(plugin->config);
-    if (plugin->config_schema != NULL) cJSON_Delete(plugin->config_schema);
+    mta_config_schema_free(plugin->config_schema);
 
     free_var_list(plugin->globals);
 }

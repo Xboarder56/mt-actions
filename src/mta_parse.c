@@ -2,6 +2,7 @@
  * Plugin JSON loading: metadata, config schema, variables, functions, events and action lists.
  */
 #include "mt_actions_internal.h"
+#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -117,6 +118,224 @@ static const char* var_base_name(const char* name, char* buf, size_t size) {
     return buf;
 }
 
+// The same bytes in both: comparing as numbers would call -0.0 and 0.0 the same.
+static bool same_double(double a, double b) {
+    return memcmp(&a, &b, sizeof(double)) == 0;
+}
+
+/** Copies `text` to *at (if filling) and counts it. */
+static const char* schema_text(const char* text, bool fill, char** at, size_t* size) {
+    size_t length = strlen(text) + 1;
+    *size += length;
+    if (!fill) return NULL;
+
+    char* copy = *at;
+    memcpy(copy, text, length);
+    *at += length;
+    return copy;
+}
+
+/**
+ * Reads one member of the "config" object into `field`. Without `fill` nothing is kept: only
+ * the size of its texts is added to *size.
+ */
+static void load_config_field(
+    mta_config_field_t* field, cJSON* json, bool fill, char** at, size_t* size
+) {
+    memset(field, 0, sizeof(*field));
+    field->key = schema_text(json->string, fill, at, size);
+
+    cJSON* item = cJSON_GetObjectItem(json, "type");
+
+    if (item != NULL && cJSON_IsString(item) && item->valuestring != NULL) {
+        const char* type = item->valuestring;
+
+        if (!strcmp(type, "bool")) {
+            field->type = MTA_CONFIG_FIELD_BOOL;
+        } else if (!strcmp(type, "int")) {
+            field->type = MTA_CONFIG_FIELD_INT;
+        } else if (!strcmp(type, "string")) {
+            field->type = MTA_CONFIG_FIELD_STRING;
+        } else {
+            field->type = MTA_CONFIG_FIELD_OTHER;
+        }
+    }
+
+    item = cJSON_GetObjectItem(json, "label");
+
+    if (item != NULL && cJSON_IsString(item) && item->valuestring != NULL) {
+        field->label = schema_text(item->valuestring, fill, at, size);
+    }
+
+    item = cJSON_GetObjectItem(json, "description");
+
+    if (item != NULL && cJSON_IsString(item) && item->valuestring != NULL) {
+        field->description = schema_text(item->valuestring, fill, at, size);
+    }
+
+    item = cJSON_GetObjectItem(json, "min");
+
+    if (item != NULL && cJSON_IsNumber(item)) {
+        field->flags |= MTA_CONFIG_FIELD_HAS_MIN;
+        field->min = item->valueint;
+    }
+
+    item = cJSON_GetObjectItem(json, "max");
+
+    if (item != NULL && cJSON_IsNumber(item)) {
+        field->flags |= MTA_CONFIG_FIELD_HAS_MAX;
+        field->max = item->valueint;
+    }
+
+    item = cJSON_GetObjectItem(json, "default");
+    if (item == NULL) return;
+
+    // The plain forms are kept as a value, and only when an item made from that value is the
+    // same in every member as a copy of this one. All others are kept as the copy.
+    bool plain = item->child == NULL;
+
+    if (plain && (item->type == cJSON_True || item->type == cJSON_False) &&
+        item->valuestring == NULL && same_double(item->valuedouble, 0.0)) {
+        field->def_kind = MTA_CONFIG_DEFAULT_BOOL;
+        field->def.i = item->valueint;
+        if (item->type == cJSON_True) field->flags |= MTA_CONFIG_FIELD_DEFAULT_TRUE;
+    } else if (plain && item->type == cJSON_Number && item->valuestring == NULL &&
+               same_double(item->valuedouble, (double)item->valueint)) {
+        field->def_kind = MTA_CONFIG_DEFAULT_INT;
+        field->def.i = item->valueint;
+    } else if (plain && item->type == cJSON_String && item->valuestring != NULL &&
+               item->valueint == 0 && same_double(item->valuedouble, 0.0)) {
+        field->def_kind = MTA_CONFIG_DEFAULT_STRING;
+        field->def.s = schema_text(item->valuestring, fill, at, size);
+    } else if (fill) {
+        field->def.json = cJSON_Duplicate(item, 1);
+        if (field->def.json != NULL) field->def_kind = MTA_CONFIG_DEFAULT_JSON;
+    }
+}
+
+static mta_config_schema_t* load_config_schema(cJSON* object) {
+    uint32_t count = 0;
+    size_t text_size = 0;
+    mta_config_field_t scratch;
+
+    for (cJSON* json = object->child; json != NULL; json = json->next) {
+        if (json->string == NULL) continue;
+        load_config_field(&scratch, json, false, NULL, &text_size);
+        count++;
+    }
+
+    size_t fields_size = sizeof(mta_config_schema_t) + (size_t)count * sizeof(mta_config_field_t);
+    mta_config_schema_t* schema = malloc(fields_size + text_size);
+    if (schema == NULL) return NULL;
+
+    schema->field_count = count;
+    schema->has_member = object->child != NULL;
+
+    char* at = (char*)schema + fields_size;
+    size_t filled = 0;
+    uint32_t index = 0;
+
+    for (cJSON* json = object->child; json != NULL; json = json->next) {
+        if (json->string == NULL) continue;
+        load_config_field(&schema->fields[index++], json, true, &at, &filled);
+    }
+
+    return schema;
+}
+
+void mta_config_schema_free(mta_config_schema_t* schema) {
+    if (schema == NULL) return;
+
+    for (uint32_t i = 0; i < schema->field_count; i++) {
+        mta_config_field_t* field = &schema->fields[i];
+        if (field->def_kind == MTA_CONFIG_DEFAULT_JSON) cJSON_Delete(field->def.json);
+    }
+
+    free(schema);
+}
+
+/** A new item with the field's default, as a copy of the "default" member was. NULL if none. */
+static cJSON* config_default_item(const mta_config_field_t* field) {
+    cJSON* item = NULL;
+
+    switch (field->def_kind) {
+    case MTA_CONFIG_DEFAULT_BOOL:
+        item = cJSON_CreateBool((field->flags & MTA_CONFIG_FIELD_DEFAULT_TRUE) != 0);
+        if (item != NULL) item->valueint = field->def.i;
+        break;
+
+    case MTA_CONFIG_DEFAULT_INT:
+        item = cJSON_CreateNumber((double)field->def.i);
+        break;
+
+    case MTA_CONFIG_DEFAULT_STRING:
+        item = cJSON_CreateString(field->def.s);
+        break;
+
+    case MTA_CONFIG_DEFAULT_JSON:
+        item = cJSON_Duplicate(field->def.json, 1);
+        break;
+
+    default:
+        break;
+    }
+
+    return item;
+}
+
+static void config_add_default(cJSON* config, const mta_config_field_t* field) {
+    cJSON* item = config_default_item(field);
+    if (item == NULL) return;
+    if (!cJSON_AddItemToObject(config, field->key, item)) cJSON_Delete(item);
+}
+
+// What the settings list shows as the default: the "default" member if it has the field's type.
+static bool config_default_bool(const mta_config_field_t* field) {
+    if (field->def_kind == MTA_CONFIG_DEFAULT_BOOL) {
+        return (field->flags & MTA_CONFIG_FIELD_DEFAULT_TRUE) != 0;
+    }
+
+    if (field->def_kind != MTA_CONFIG_DEFAULT_JSON) return false;
+    return cJSON_IsBool(field->def.json) && cJSON_IsTrue(field->def.json);
+}
+
+static int config_default_int(const mta_config_field_t* field) {
+    if (field->def_kind == MTA_CONFIG_DEFAULT_INT) return field->def.i;
+    if (field->def_kind != MTA_CONFIG_DEFAULT_JSON) return 0;
+    return cJSON_IsNumber(field->def.json) ? field->def.json->valueint : 0;
+}
+
+static const char* config_default_string(const mta_config_field_t* field) {
+    if (field->def_kind == MTA_CONFIG_DEFAULT_STRING) return field->def.s;
+    if (field->def_kind != MTA_CONFIG_DEFAULT_JSON) return NULL;
+    return cJSON_IsString(field->def.json) ? field->def.json->valuestring : NULL;
+}
+
+// As cJSON_GetObjectItem compares keys: without regard to case.
+static bool same_key(const char* a, const char* b) {
+    const unsigned char* x = (const unsigned char*)a;
+    const unsigned char* y = (const unsigned char*)b;
+
+    for (; tolower(*x) == tolower(*y); x++, y++) {
+        if (*x == '\0') return true;
+    }
+
+    return false;
+}
+
+/** The first field with this key, as cJSON_GetObjectItem found it in the object. */
+static const mta_config_field_t* config_find_field(
+    const mta_config_schema_t* schema, const char* key
+) {
+    if (schema == NULL || key == NULL) return NULL;
+
+    for (uint32_t i = 0; i < schema->field_count; i++) {
+        if (same_key(key, schema->fields[i].key)) return &schema->fields[i];
+    }
+
+    return NULL;
+}
+
 void mta_load_plugin(mta_plugin_t** out, cJSON* root) {
     if (out == NULL || root == NULL) return;
 
@@ -147,7 +366,7 @@ void mta_load_plugin(mta_plugin_t** out, cJSON* root) {
     if (item != NULL && cJSON_IsArray(item)) plugin->permissions = cJSON_Duplicate(item, 1);
 
     item = cJSON_GetObjectItem(root, "config");
-    if (item != NULL && cJSON_IsObject(item)) plugin->config_schema = cJSON_Duplicate(item, 1);
+    if (item != NULL && cJSON_IsObject(item)) plugin->config_schema = load_config_schema(item);
 
     item = cJSON_GetObjectItem(root, "match");
     if (item != NULL) {
@@ -285,9 +504,7 @@ void mta_load_plugin(mta_plugin_t** out, cJSON* root) {
         }
     }
 
-    if (plugin->config_schema != NULL && cJSON_IsObject(plugin->config_schema)) {
-        mta_plugin_set_config(plugin, NULL);
-    }
+    if (plugin->config_schema != NULL) mta_plugin_set_config(plugin, NULL);
 
     *out = plugin;
 }
@@ -380,11 +597,11 @@ void mta_plugin_set_config(mta_plugin_t* plugin, cJSON* user_config) {
         plugin->config = NULL;
     }
 
-    cJSON* schema = plugin->config_schema;
+    const mta_config_schema_t* schema = plugin->config_schema;
     cJSON* config = cJSON_CreateObject();
     if (config == NULL) return;
 
-    if (schema == NULL || !cJSON_IsObject(schema)) {
+    if (schema == NULL) {
         // No schema: take the user config verbatim.
         if (user_config != NULL) {
             cJSON_Delete(config);
@@ -395,33 +612,28 @@ void mta_plugin_set_config(mta_plugin_t* plugin, cJSON* user_config) {
         return;
     }
 
-    for (cJSON* field = schema->child; field != NULL; field = field->next) {
-        const char* key = field->string;
-        if (key == NULL) continue;
+    for (uint32_t i = 0; i < schema->field_count; i++) {
+        const mta_config_field_t* field = &schema->fields[i];
+        if (field->type == MTA_CONFIG_FIELD_UNTYPED) continue;
 
-        cJSON* type = cJSON_GetObjectItem(field, "type");
-        cJSON* def = cJSON_GetObjectItem(field, "default");
-        if (type == NULL || !cJSON_IsString(type)) continue;
-
+        const char* key = field->key;
         cJSON* value = user_config ? cJSON_GetObjectItem(user_config, key) : NULL;
 
         if (value != NULL) {
-            const char* t = type->valuestring;
-
-            if (!strcmp(t, "bool") && cJSON_IsBool(value)) {
+            if (field->type == MTA_CONFIG_FIELD_BOOL && cJSON_IsBool(value)) {
                 cJSON_AddBoolToObject(config, key, cJSON_IsTrue(value));
-            } else if (!strcmp(t, "int") && cJSON_IsNumber(value)) {
+            } else if (field->type == MTA_CONFIG_FIELD_INT && cJSON_IsNumber(value)) {
                 cJSON_AddNumberToObject(config, key, (double)value->valueint);
-            } else if (!strcmp(t, "string") && cJSON_IsString(value)) {
+            } else if (field->type == MTA_CONFIG_FIELD_STRING && cJSON_IsString(value)) {
                 cJSON_AddStringToObject(config, key, value->valuestring);
-            } else if (def != NULL) {
-                cJSON_AddItemToObject(config, key, cJSON_Duplicate(def, 1));
+            } else {
+                config_add_default(config, field);
             }
 
             continue;
         }
 
-        if (def != NULL) cJSON_AddItemToObject(config, key, cJSON_Duplicate(def, 1));
+        config_add_default(config, field);
     }
 
     plugin->config = config;
@@ -457,8 +669,7 @@ cJSON* mta_plugin_get_permissions(mta_plugin_t* plugin) {
 
 bool mta_plugin_has_config_schema(mta_plugin_t* plugin) {
     if (plugin == NULL || plugin->config_schema == NULL) return false;
-    if (!cJSON_IsObject(plugin->config_schema)) return false;
-    return plugin->config_schema->child != NULL;
+    return plugin->config_schema->has_member;
 }
 
 bool mta_plugin_get_config_value(
@@ -498,16 +709,13 @@ bool mta_plugin_set_config_value(
     if (plugin->config == NULL) return false;
 
     // Enforce the schema type when the field is declared.
-    if (plugin->config_schema != NULL) {
-        cJSON* field = cJSON_GetObjectItem(plugin->config_schema, key);
-        cJSON* type = field ? cJSON_GetObjectItem(field, "type") : NULL;
+    const mta_config_field_t* field = config_find_field(plugin->config_schema, key);
 
-        if (type != NULL && cJSON_IsString(type)) {
-            const char* t = type->valuestring;
-            if (!strcmp(t, "bool") && value->type != MTA_CONFIG_TYPE_BOOL) return false;
-            if (!strcmp(t, "int") && value->type != MTA_CONFIG_TYPE_INT) return false;
-            if (!strcmp(t, "string") && value->type != MTA_CONFIG_TYPE_STRING) return false;
-        }
+    if (field != NULL) {
+        mta_config_type_t given = value->type;
+        if (field->type == MTA_CONFIG_FIELD_BOOL && given != MTA_CONFIG_TYPE_BOOL) return false;
+        if (field->type == MTA_CONFIG_FIELD_INT && given != MTA_CONFIG_TYPE_INT) return false;
+        if (field->type == MTA_CONFIG_FIELD_STRING && given != MTA_CONFIG_TYPE_STRING) return false;
     }
 
     cJSON_DeleteItemFromObject(plugin->config, key);
@@ -551,57 +759,44 @@ void mta_plugin_iterate_config_fields(
 ) {
     if (plugin == NULL || iterator == NULL || plugin->config_schema == NULL) return;
 
-    cJSON* schema = plugin->config_schema;
+    const mta_config_schema_t* schema = plugin->config_schema;
     cJSON* config = plugin->config;
 
-    if (!cJSON_IsObject(schema)) return;
+    for (uint32_t i = 0; i < schema->field_count; i++) {
+        const mta_config_field_t* field = &schema->fields[i];
+        if (field->type == MTA_CONFIG_FIELD_UNTYPED) continue;
 
-    for (cJSON* field = schema->child; field != NULL; field = field->next) {
-        if (field->string == NULL) continue;
-
-        cJSON* type = cJSON_GetObjectItem(field, "type");
-        if (type == NULL || !cJSON_IsString(type)) continue;
-
-        const char* t = type->valuestring;
         mta_config_field_info_t info;
         memset(&info, 0, sizeof(info));
-        info.field_name = field->string;
+        info.field_name = field->key;
+        info.label = field->label;
+        info.description = field->description;
 
-        cJSON* item = cJSON_GetObjectItem(field, "label");
-        info.label = (item != NULL && cJSON_IsString(item)) ? item->valuestring : NULL;
+        info.has_min = (field->flags & MTA_CONFIG_FIELD_HAS_MIN) != 0;
+        info.min = field->min;
+        info.has_max = (field->flags & MTA_CONFIG_FIELD_HAS_MAX) != 0;
+        info.max = field->max;
 
-        item = cJSON_GetObjectItem(field, "description");
-        info.description = (item != NULL && cJSON_IsString(item)) ? item->valuestring : NULL;
+        cJSON* cur = config ? cJSON_GetObjectItem(config, field->key) : NULL;
 
-        cJSON* min = cJSON_GetObjectItem(field, "min");
-        cJSON* max = cJSON_GetObjectItem(field, "max");
-
-        info.has_min = min != NULL && cJSON_IsNumber(min);
-        info.min = info.has_min ? min->valueint : 0;
-        info.has_max = max != NULL && cJSON_IsNumber(max);
-        info.max = info.has_max ? max->valueint : 0;
-
-        cJSON* def = cJSON_GetObjectItem(field, "default");
-        cJSON* cur = config ? cJSON_GetObjectItem(config, field->string) : NULL;
-
-        if (!strcmp(t, "bool")) {
-            bool d = def != NULL && cJSON_IsBool(def) && cJSON_IsTrue(def);
+        if (field->type == MTA_CONFIG_FIELD_BOOL) {
+            bool d = config_default_bool(field);
             info.type = MTA_CONFIG_TYPE_BOOL;
             info.default_value.type = MTA_CONFIG_TYPE_BOOL;
             info.default_value.value.bool_value = d;
             info.current_value.type = MTA_CONFIG_TYPE_BOOL;
             info.current_value.value.bool_value =
                 (cur != NULL && cJSON_IsBool(cur)) ? cJSON_IsTrue(cur) != 0 : d;
-        } else if (!strcmp(t, "int")) {
-            int d = (def != NULL && cJSON_IsNumber(def)) ? def->valueint : 0;
+        } else if (field->type == MTA_CONFIG_FIELD_INT) {
+            int d = config_default_int(field);
             info.type = MTA_CONFIG_TYPE_INT;
             info.default_value.type = MTA_CONFIG_TYPE_INT;
             info.default_value.value.int_value = d;
             info.current_value.type = MTA_CONFIG_TYPE_INT;
             info.current_value.value.int_value =
                 (cur != NULL && cJSON_IsNumber(cur)) ? cur->valueint : d;
-        } else if (!strcmp(t, "string")) {
-            const char* d = (def != NULL && cJSON_IsString(def)) ? def->valuestring : NULL;
+        } else if (field->type == MTA_CONFIG_FIELD_STRING) {
+            const char* d = config_default_string(field);
             info.type = MTA_CONFIG_TYPE_STRING;
             info.default_value.type = MTA_CONFIG_TYPE_STRING;
             info.default_value.value.string_value = d;

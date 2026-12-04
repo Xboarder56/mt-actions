@@ -154,6 +154,47 @@ static int h_reenter(mta_plugin_t* p, mta_scope_t* s, mta_arg_t* a, uint8_t n) {
     return mta_return_void(p, s);
 }
 
+static int _reenter_str_count = 1;
+
+/**
+ * Raise "inner_s" events from inside a running handler, each with a string made at run time (as
+ * concat, to_string or a host function's string result make them) and the caller's literal.
+ */
+static int h_reenter_str(mta_plugin_t* p, mta_scope_t* s, mta_arg_t* a, uint8_t n) {
+    for (int i = 0; i < _reenter_str_count; i++) {
+        char text[24];
+        snprintf(text, sizeof(text), "runtime-%d", i + 1);
+
+        mta_arg_t args[2];
+        memset(args, 0, sizeof(args));
+        args[0].type = MTA_ARG_STRING_REF;
+        args[0].val.str = mta_string_intern(&p->strings, text);
+        if (n) args[1] = a[0];
+
+        mta_result_t r;
+        int ret = mta_event_invoke_with_args_scope(p, "inner_s", args, 2, s, &r);
+        logf_("HOST reenter_str queued #%d ret=%d status=%d", i, ret, r.status);
+    }
+    return mta_return_void(p, s);
+}
+
+/** A string made at run time by the queued handler itself. */
+static int h_decoy(mta_plugin_t* p, mta_scope_t* s, mta_arg_t* a, uint8_t n) {
+    mta_string_intern(&p->strings, "decoy");
+    return mta_return_void(p, s);
+}
+
+static int h_show(mta_plugin_t* p, mta_scope_t* s, mta_arg_t* a, uint8_t n) {
+    char buf[128] = "HOST show(";
+    for (uint8_t i = 0; i < n; i++) {
+        const char* str = mta_arg_get_string(p, s, a, i);
+        if (i) strcat(buf, ",");
+        strncat(buf, str ? str : "<none>", 40);
+    }
+    logf_("%s)", buf);
+    return mta_return_void(p, s);
+}
+
 static int h_slow(mta_plugin_t* p, mta_scope_t* s, mta_arg_t* a, uint8_t n) {
     logf_("HOST slow begin");
     usleep(200 * 1000);
@@ -287,6 +328,61 @@ static void test_reentrant_queue(void) {
     CHECK(strstr(_log, "HOST record(50,51,52,53)") == NULL, "5th event dropped");
     CHECK(strstr(_log, "HOST record(40,41,42,43)") != NULL, "4th event ran");
     for (int i = 0; i < 5; i++) CHECK(_reenter_rets[i] == 0, "re-entrant invoke %d returns 0", i);
+
+    mta_scope_destroy(s);
+    mta_plugin_free(p);
+    free(p);
+}
+
+/**
+ * A queued event's string arguments. An argument names its string by pool id, and strings made
+ * while a handler runs are released when that handler ends, which is before the events it queued
+ * run. The queue has to carry such a string itself.
+ */
+static void test_queued_string_args(void) {
+    printf("queued events with string arguments\n");
+    mta_plugin_t* p = load("{\"name\":\"qstr\",\"events\":{"
+                           " \"outer\":[{\"reenter_str\":[\"literal\"]},{\"record\":[1]}],"
+                           " \"inner_s\":{\"args\":[\"a\",\"b\"],"
+                           "  \"actions\":[{\"decoy\":[]},{\"show\":[\"$a\",\"$b\"]}]}}}");
+    mta_scope_t* s = scope_for(p);
+    mta_result_t r;
+    uint16_t base = p->base_string_count;
+
+    // One queued event: the run-time string and the plugin's own literal both arrive, although
+    // the queued handler makes a string of its own first (which takes the freed id).
+    _reenter_str_count = 1;
+    reset_log();
+    CHECK(fire(p, s, "outer", 0, &r) == 0, "outer ok");
+    CHECK(strstr(_log, "HOST reenter_str queued #0 ret=0 status=-1") != NULL, "queued:\n%s", _log);
+    CHECK(strstr(_log, "HOST show(runtime-1,literal)") != NULL, "string arrives:\n%s", _log);
+    CHECK(p->pending_count == 0, "queue drained");
+    CHECK(p->strings.count == base, "run-time strings released: %d of %d", p->strings.count, base);
+    CHECK(p->base_string_count == base, "base unchanged");
+
+    // Three queued at once: each keeps its own string, in order.
+    _reenter_str_count = 3;
+    reset_log();
+    fire(p, s, "outer", 0, &r);
+    const char* s1 = strstr(_log, "HOST show(runtime-1,literal)");
+    const char* s2 = strstr(_log, "HOST show(runtime-2,literal)");
+    const char* s3 = strstr(_log, "HOST show(runtime-3,literal)");
+    CHECK(s1 && s2 && s3 && s1 < s2 && s2 < s3, "three strings, in order:\n%s", _log);
+    CHECK(p->strings.count == base, "run-time strings released: %d of %d", p->strings.count, base);
+
+    // Six: four queued, two dropped with nothing kept for them; and again afterwards.
+    for (int round = 0; round < 2; round++) {
+        _reenter_str_count = 6;
+        reset_log();
+        fire(p, s, "outer", 0, &r);
+        int shown = 0;
+        for (const char* c = _log; (c = strstr(c, "HOST show(runtime-")); c++) shown++;
+        CHECK(shown == 4, "4 queued events ran, got %d\n%s", shown, _log);
+        CHECK(strstr(_log, "HOST show(runtime-4,literal)") != NULL, "4th ran with its string");
+        CHECK(strstr(_log, "runtime-5,") == NULL, "5th dropped");
+        CHECK(p->pending_count == 0, "queue drained");
+        CHECK(p->strings.count == base, "run-time strings released");
+    }
 
     mta_scope_destroy(s);
     mta_plugin_free(p);
@@ -639,6 +735,9 @@ int main(int argc, char** argv) {
     mta_register_system_function("record", h_record, NULL);
     mta_register_system_function("reenter", h_reenter, NULL);
     mta_register_system_function("slow", h_slow, NULL);
+    mta_register_system_function("reenter_str", h_reenter_str, NULL);
+    mta_register_system_function("decoy", h_decoy, NULL);
+    mta_register_system_function("show", h_show, NULL);
     mta_register_system_function("fan_out", h_fan_out, NULL);
     mta_register_system_function("who", h_who, NULL);
     mta_register_system_function("ble_write", h_ble_write, "ble:write");
@@ -650,6 +749,7 @@ int main(int argc, char** argv) {
 
     test_permissions();
     test_reentrant_queue();
+    test_queued_string_args();
     test_cross_task_lock();
     test_driver_instances(argv[1]);
     test_instance_lifetime();

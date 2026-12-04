@@ -174,10 +174,15 @@ typedef struct mta_pending_event {
     char name[MTA_PENDING_EVENT_NAME_MAX];          // +0x00
     mta_arg_t args[MTA_PENDING_EVENT_ARGS_MAX];     // +0x20
     uint8_t arg_count;                              // +0x40
+    // Bit i: args[i] names a string that is in `strings`, not in the pool (mta_exec.c).
+    uint8_t string_mask;
     mta_scope_t* scope;                             // +0x44
     // Driver instance owning scope, pinned while the event is queued (mta_driver.c); unpinned
     // by whichever task runs the event. NULL for events not sent to a driver instance.
     struct mta_driver_instance* instance;
+    // Copies of the strings marked in string_mask, back to back in argument order; one block,
+    // freed by whoever runs (or drops) the entry. NULL if there are none.
+    char* strings;
 } mta_pending_event_t;
 #endif
 

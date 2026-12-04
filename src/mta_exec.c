@@ -972,6 +972,103 @@ static int invoke(
     mta_result_t* result
 );
 
+#if MTA_HAS_RTOS
+// A string argument names its string by pool id. Strings made while a handler runs (concat,
+// to_string, a host function's string result) have ids from base_string_count up and are
+// released when that handler ends, which is before the events it queued run: the id would then
+// name nothing, or whatever string the queued handler makes next. So a queued entry carries
+// copies of such strings, and they are interned again when the entry runs. Strings from the
+// plugin file keep their ids and need no copy.
+
+// An id that names no string (the pool never has this many).
+#define STRING_ID_NONE UINT16_MAX
+
+static bool names_string(const mta_arg_t* arg) {
+    return arg->type == MTA_ARG_STRING_REF || arg->type == MTA_ARG_VAR_REF;
+}
+
+/**
+ * Fill a queue entry's arguments from the caller's, copying the strings that will not outlive
+ * the running handler. Returns false, with nothing allocated, if there is no memory for them.
+ */
+static bool pending_set_args(
+    mta_plugin_t* plugin, mta_pending_event_t* pending, const mta_arg_t* args, uint8_t count
+) {
+    size_t size = 0;
+
+    pending->arg_count = count;
+    pending->string_mask = 0;
+    pending->strings = NULL;
+
+    for (uint8_t i = 0; i < count; i++) {
+        pending->args[i] = args[i];
+        if (!names_string(&args[i]) || args[i].val.str < plugin->base_string_count) continue;
+
+        const char* str = mta_string_get(&plugin->strings, args[i].val.str);
+
+        if (str == NULL) {
+            // Names nothing already; keep it that way.
+            pending->args[i].val.str = STRING_ID_NONE;
+        } else {
+            pending->string_mask |= (uint8_t)(1u << i);
+            size += strlen(str) + 1;
+        }
+    }
+
+    if (pending->string_mask == 0) return true;
+
+    char* out = malloc(size);
+
+    if (out == NULL) {
+        pending->string_mask = 0;
+        return false;
+    }
+
+    pending->strings = out;
+
+    for (uint8_t i = 0; i < count; i++) {
+        if (!(pending->string_mask & (1u << i))) continue;
+
+        const char* str = mta_string_get(&plugin->strings, args[i].val.str);
+        size_t len = strlen(str) + 1;
+        memcpy(out, str, len);
+        out += len;
+    }
+
+    return true;
+}
+
+/**
+ * Put a queued entry's strings back into the pool and point its arguments at them. Called with
+ * the plugin lock held, at the start of the entry's handler; they are released with the
+ * handler's own run-time strings when it ends.
+ */
+static void pending_restore_strings(
+    mta_plugin_t* plugin, mta_arg_t* args, uint8_t count, const char* strings, uint8_t mask
+) {
+    for (uint8_t i = 0; i < count && strings != NULL; i++) {
+        if (!(mask & (1u << i))) continue;
+
+        uint16_t id = mta_string_intern(&plugin->strings, strings);
+        // Without memory the id names nothing yet, and must not come to name a later string.
+        args[i].val.str = mta_string_get(&plugin->strings, id) != NULL ? id : STRING_ID_NONE;
+        strings += strlen(strings) + 1;
+    }
+}
+#endif
+
+static int invoke_event(
+    mta_plugin_t* plugin,
+    const char* event,
+    mta_arg_t* args,
+    uint8_t arg_count,
+    mta_scope_t* scope,
+    struct mta_driver_instance* instance,
+    mta_result_t* result,
+    const char* queued_strings,
+    uint8_t queued_string_mask
+);
+
 int mta_event_invoke_with_args_scope(
     mta_plugin_t* plugin,
     const char* event,
@@ -1003,6 +1100,22 @@ static int invoke(
     mta_scope_t* scope,
     struct mta_driver_instance* instance,
     mta_result_t* result
+) {
+    return invoke_event(plugin, event, args, arg_count, scope, instance, result, NULL, 0);
+}
+
+// queued_strings / queued_string_mask: for an entry taken from the pending queue, its copied
+// strings (pending_restore_strings); NULL and 0 otherwise.
+static int invoke_event(
+    mta_plugin_t* plugin,
+    const char* event,
+    mta_arg_t* args,
+    uint8_t arg_count,
+    mta_scope_t* scope,
+    struct mta_driver_instance* instance,
+    mta_result_t* result,
+    const char* queued_strings,
+    uint8_t queued_string_mask
 ) {
     int index = -1;
 
@@ -1053,17 +1166,17 @@ static int invoke(
                 uint8_t count =
                     arg_count < MTA_PENDING_EVENT_ARGS_MAX ? arg_count : MTA_PENDING_EVENT_ARGS_MAX;
 
-                strncpy(pending->name, event, sizeof(pending->name) - 1);
-                pending->name[sizeof(pending->name) - 1] = '\0';
-
-                for (uint8_t i = 0; i < count; i++) {
-                    pending->args[i] = args[i];
+                if (pending_set_args(plugin, pending, args, count)) {
+                    strncpy(pending->name, event, sizeof(pending->name) - 1);
+                    pending->name[sizeof(pending->name) - 1] = '\0';
+                    pending->scope = scope;
+                    pending->instance = instance;
+                    plugin->pending_count++;
+                } else {
+                    // Rather no event than one with another string.
+                    MTA_LOGW(TAG, "no memory to queue re-entrant event '%s', dropping it", event);
+                    if (instance != NULL) mta_driver_instance_unpin(instance);
                 }
-
-                pending->arg_count = count;
-                pending->scope = scope;
-                pending->instance = instance;
-                plugin->pending_count++;
             } else {
                 MTA_LOGW(TAG, "pending event queue full, dropping re-entrant event '%s'", event);
             }
@@ -1079,6 +1192,13 @@ static int invoke(
 
         xSemaphoreTake(plugin->lock, portMAX_DELAY);
     }
+
+    if (queued_string_mask != 0) {
+        pending_restore_strings(plugin, args, arg_count, queued_strings, queued_string_mask);
+    }
+#else
+    (void)queued_strings;
+    (void)queued_string_mask;
 #endif
 
     mta_event_def_t* evt = &plugin->events[index];
@@ -1142,9 +1262,18 @@ static int invoke(
             );
             xSemaphoreGive(plugin->lock);
 
-            invoke(
-                plugin, pending.name, pending.args, pending.arg_count, pending.scope, NULL, NULL
+            invoke_event(
+                plugin,
+                pending.name,
+                pending.args,
+                pending.arg_count,
+                pending.scope,
+                NULL,
+                NULL,
+                pending.strings,
+                pending.string_mask
             );
+            free(pending.strings);
             if (pending.instance != NULL) mta_driver_instance_unpin(pending.instance);
         }
     }

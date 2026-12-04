@@ -172,9 +172,15 @@ static bool same_double(double a, double b) {
     return memcmp(&a, &b, sizeof(double)) == 0;
 }
 
-/** Copies `text` to *at (if filling) and counts it. */
-static const char* schema_text(const char* text, bool fill, char** at, size_t* size) {
+/**
+ * Copies `text` to *at (if filling) and counts it. A text that would pass `end` is neither
+ * copied nor counted, so the caller's count comes out short and the load is refused.
+ */
+static const char* schema_text(
+    const char* text, bool fill, char** at, const char* end, size_t* size
+) {
     size_t length = strlen(text) + 1;
+    if (fill && (size_t)(end - *at) < length) return NULL;
     *size += length;
     if (!fill) return NULL;
 
@@ -189,10 +195,16 @@ static const char* schema_text(const char* text, bool fill, char** at, size_t* s
  * the size of its texts is added to *size. Sets *failed if a default could not be copied.
  */
 static void load_config_field(
-    mta_config_field_t* field, cJSON* json, bool fill, char** at, size_t* size, bool* failed
+    mta_config_field_t* field,
+    cJSON* json,
+    bool fill,
+    char** at,
+    const char* end,
+    size_t* size,
+    bool* failed
 ) {
     memset(field, 0, sizeof(*field));
-    field->key = schema_text(json->string, fill, at, size);
+    field->key = schema_text(json->string, fill, at, end, size);
 
     cJSON* item = cJSON_GetObjectItem(json, "type");
 
@@ -213,13 +225,13 @@ static void load_config_field(
     item = cJSON_GetObjectItem(json, "label");
 
     if (item != NULL && cJSON_IsString(item) && item->valuestring != NULL) {
-        field->label = schema_text(item->valuestring, fill, at, size);
+        field->label = schema_text(item->valuestring, fill, at, end, size);
     }
 
     item = cJSON_GetObjectItem(json, "description");
 
     if (item != NULL && cJSON_IsString(item) && item->valuestring != NULL) {
-        field->description = schema_text(item->valuestring, fill, at, size);
+        field->description = schema_text(item->valuestring, fill, at, end, size);
     }
 
     item = cJSON_GetObjectItem(json, "min");
@@ -255,7 +267,7 @@ static void load_config_field(
     } else if (plain && item->type == cJSON_String && item->valuestring != NULL &&
                item->valueint == 0 && same_double(item->valuedouble, 0.0)) {
         field->def_kind = MTA_CONFIG_DEFAULT_STRING;
-        field->def.s = schema_text(item->valuestring, fill, at, size);
+        field->def.s = schema_text(item->valuestring, fill, at, end, size);
     } else if (fill) {
         field->def.json = cJSON_Duplicate(item, 1);
 
@@ -274,7 +286,7 @@ static mta_config_schema_t* load_config_schema(cJSON* object, bool* failed) {
 
     for (cJSON* json = object->child; json != NULL; json = json->next) {
         if (json->string == NULL) continue;
-        load_config_field(&scratch, json, false, NULL, &text_size, failed);
+        load_config_field(&scratch, json, false, NULL, NULL, &text_size, failed);
         count++;
     }
 
@@ -293,9 +305,11 @@ static mta_config_schema_t* load_config_schema(cJSON* object, bool* failed) {
     size_t filled = 0;
     uint32_t index = 0;
 
-    for (cJSON* json = object->child; json != NULL; json = json->next) {
+    const char* end = at + text_size;
+
+    for (cJSON* json = object->child; json != NULL && index < count; json = json->next) {
         if (json->string == NULL) continue;
-        load_config_field(&schema->fields[index++], json, true, &at, &filled, failed);
+        load_config_field(&schema->fields[index++], json, true, &at, end, &filled, failed);
     }
 
     // Both passes read the same members, so they must agree; if not, the block is wrong and

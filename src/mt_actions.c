@@ -118,9 +118,17 @@ void mta_plugin_free(mta_plugin_t* plugin) {
         plugin->lock = NULL;
     }
 
-    // Nothing is queued once no handler runs; should an entry be left, its strings go with it.
+    // Nothing is queued once no handler runs; should an entry be left, its strings go with it
+    // and its instance pin is dropped, or mta_driver_instance_destroy would wait for it forever.
     if (plugin->pending != NULL) {
-        for (uint8_t i = 0; i < plugin->pending_count; i++) free(plugin->pending[i].strings);
+        for (uint8_t i = 0; i < plugin->pending_count; i++) {
+            mta_pending_event_t* entry = &plugin->pending[i];
+            free(entry->strings);
+            entry->strings = NULL;
+            if (entry->instance != NULL) mta_driver_instance_unpin(entry->instance);
+            entry->instance = NULL;
+        }
+
         free(plugin->pending);
         plugin->pending = NULL;
     }

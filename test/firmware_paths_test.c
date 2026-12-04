@@ -917,6 +917,41 @@ static void test_instance_lifetime(void) {
     free(p);
 }
 
+/**
+ * A plugin freed with an entry still queued drops that entry's instance pin and its strings;
+ * otherwise mta_driver_instance_destroy would wait for the pin forever.
+ */
+static void test_free_drops_queued_pins(void) {
+    printf("plugin free drops queued instance pins\n");
+    mta_plugin_t* p = load("{\"name\":\"qdrv\",\"type\":\"ble_driver\",\"events\":{"
+                           "\"ping\":[{\"log\":[\"Q ping\"]}]}}");
+    CHECK(p != NULL, "load");
+    if (!p) return;
+
+    mta_driver_instance_t* inst = mta_driver_instance_create(p, (void*)0xC, &IO);
+    CHECK(inst != NULL, "create");
+    if (!inst) return;
+
+    // Leave one entry in the queue, as a re-entrant dispatch would: it holds a pin and a string
+    // block. (Entries are normally drained before the handler returns.)
+    p->pending = calloc(MTA_PENDING_EVENTS_MAX, sizeof(mta_pending_event_t));
+    CHECK(p->pending != NULL && mta_driver_instance_pin(inst), "queue an entry with a pin");
+    strcpy(p->pending[0].name, "ping");
+    p->pending[0].scope = mta_driver_instance_get_scope(inst);
+    p->pending[0].instance = inst;
+    p->pending[0].strings = strdup("left-over");
+    p->pending_count = 1;
+    CHECK(inst->refs == 1, "entry pins the instance (%u)", inst->refs);
+
+    mta_plugin_free(p);
+    free(p);
+    CHECK(inst->refs == 0, "free dropped the entry's pin (%u)", inst->refs);
+
+    // The plugin is gone, so destroy must not call its disconnect handler.
+    inst->plugin = NULL;
+    mta_driver_instance_destroy(inst);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s <lovense plugin.json>\n", argv[0]);
@@ -951,6 +986,7 @@ int main(int argc, char** argv) {
     test_cross_task_lock();
     test_driver_instances(argv[1]);
     test_instance_lifetime();
+    test_free_drops_queued_pins();
 
     printf("%d/%d checks passed\n", _checks - _fails, _checks);
     return _fails ? 1 : 0;

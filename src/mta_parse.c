@@ -298,6 +298,21 @@ static mta_config_schema_t* load_config_schema(cJSON* object, bool* failed) {
         load_config_field(&schema->fields[index++], json, true, &at, &filled, failed);
     }
 
+    // Both passes read the same members, so they must agree; if not, the block is wrong and
+    // the plugin is not loaded (the schema stays attached so mta_plugin_free releases it).
+    if (index != count || filled != text_size) {
+        MTA_LOGW(
+            TAG,
+            "config schema passes disagree (%u/%u fields, %u/%u text bytes)",
+            (unsigned)index,
+            (unsigned)count,
+            (unsigned)filled,
+            (unsigned)text_size
+        );
+        if (index < count) schema->field_count = index; // only these were set
+        *failed = true;
+    }
+
     return schema;
 }
 

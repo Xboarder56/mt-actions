@@ -304,11 +304,16 @@ static void test_reentrant_queue(void) {
     mta_scope_t* s = scope_for(p);
     mta_result_t r;
 
+    // The queue is made for the first re-entrant event, not with the plugin.
+    CHECK(p->pending == NULL && p->pending_count == 0, "no queue before the first queued event");
+    CHECK(fire(p, s, "inner", 7, &r) == 0 && p->pending == NULL, "a plain event makes no queue");
+
     // One re-entrant event: queued (returns 0, status -1), runs after outer's actions but
     // before outer's event-exit, with at most 4 args.
     _reenter_count = 1;
     reset_log();
     CHECK(fire(p, s, "outer", 0, &r) == 0, "outer ok");
+    CHECK(p->pending != NULL, "queue made");
     CHECK(_reenter_rets[0] == 0 && _reenter_status[0] == -1, "queued: ret 0, status -1");
     const char* rec_outer = strstr(_log, "HOST record(1)");
     const char* rec_inner = strstr(_log, "HOST record(10,11,12,13)");

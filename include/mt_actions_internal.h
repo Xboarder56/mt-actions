@@ -202,8 +202,11 @@ struct mta_plugin {
     void* reserved;                 // +0x38
 #if MTA_HAS_RTOS
     SemaphoreHandle_t lock;                                  // +0x3c
-    mta_pending_event_t pending[MTA_PENDING_EVENTS_MAX];     // +0x40
-    uint8_t pending_count;                                   // +0x160
+    // The queue of re-entrant events: MTA_PENDING_EVENTS_MAX entries, allocated when the first
+    // event is queued and kept until the plugin is freed (most plugins never queue one, and the
+    // array is three quarters of this struct). Set once, by the lock holder; read under the lock.
+    mta_pending_event_t* pending;                            // +0x40
+    uint8_t pending_count;
 #endif
     mta_var_def_t* globals;         // +0x164 (+0x3c without RTOS)
     char* name;

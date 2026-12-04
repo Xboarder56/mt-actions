@@ -1147,11 +1147,16 @@ static int invoke_event(
         // An event raised from inside a running handler (same task) is queued and dispatched
         // once the current handler has finished, instead of deadlocking or recursing.
         if (xSemaphoreGetMutexHolder(plugin->lock) == xTaskGetCurrentTaskHandle()) {
-            // Only the lock holder (this task) adds entries. An entry for a driver instance holds
-            // a pin on it until the entry has run, so the instance cannot be freed meanwhile; no
-            // pin (instance being destroyed), no entry.
-            if (instance != NULL && plugin->pending_count < MTA_PENDING_EVENTS_MAX &&
-                !mta_driver_instance_pin(instance)) {
+            // Only the lock holder (this task) adds entries, and makes the queue for the first.
+            if (plugin->pending == NULL) {
+                plugin->pending = calloc(MTA_PENDING_EVENTS_MAX, sizeof(mta_pending_event_t));
+            }
+
+            bool room = plugin->pending != NULL && plugin->pending_count < MTA_PENDING_EVENTS_MAX;
+
+            // An entry for a driver instance holds a pin on it until the entry has run, so the
+            // instance cannot be freed meanwhile; no pin (instance being destroyed), no entry.
+            if (instance != NULL && room && !mta_driver_instance_pin(instance)) {
                 if (result != NULL) {
                     result->type = MTA_ARG_INT;
                     result->val.i = 0;
@@ -1161,7 +1166,7 @@ static int invoke_event(
                 return -1;
             }
 
-            if (plugin->pending_count < MTA_PENDING_EVENTS_MAX) {
+            if (room) {
                 mta_pending_event_t* pending = &plugin->pending[plugin->pending_count];
                 uint8_t count =
                     arg_count < MTA_PENDING_EVENT_ARGS_MAX ? arg_count : MTA_PENDING_EVENT_ARGS_MAX;
@@ -1177,6 +1182,8 @@ static int invoke_event(
                     MTA_LOGW(TAG, "no memory to queue re-entrant event '%s', dropping it", event);
                     if (instance != NULL) mta_driver_instance_unpin(instance);
                 }
+            } else if (plugin->pending == NULL) {
+                MTA_LOGW(TAG, "no memory for the event queue, dropping event '%s'", event);
             } else {
                 MTA_LOGW(TAG, "pending event queue full, dropping re-entrant event '%s'", event);
             }

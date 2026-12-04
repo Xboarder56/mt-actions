@@ -44,6 +44,8 @@ void mta_plugin_init(mta_plugin_t* plugin) {
 
 #if MTA_HAS_RTOS
     plugin->lock = xSemaphoreCreateMutex();
+    plugin->pending = NULL;
+    plugin->pending_count = 0;
 #endif
 }
 
@@ -99,6 +101,15 @@ void mta_plugin_free(mta_plugin_t* plugin) {
         vSemaphoreDelete(plugin->lock);
         plugin->lock = NULL;
     }
+
+    // Nothing is queued once no handler runs; should an entry be left, its strings go with it.
+    if (plugin->pending != NULL) {
+        for (uint8_t i = 0; i < plugin->pending_count; i++) free(plugin->pending[i].strings);
+        free(plugin->pending);
+        plugin->pending = NULL;
+    }
+
+    plugin->pending_count = 0;
 #endif
 
     free(plugin->match);

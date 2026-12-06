@@ -8,7 +8,15 @@ differences from Maus-Tec's runtime.
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+- `mta_load_plugin_stream()`: loads a plugin a part at a time (one function or event at a time)
+  from a file or memory through a read callback, so the load holds the plugin plus its largest part
+  instead of the whole parsed file (about 3.7 times its size). It builds the same plugin as
+  `mta_load_plugin()`, which is unchanged for callers; texts it does not take (not an object,
+  malformed, too deep) are reported for the caller to load the old way. `test/stream_test.c` holds
+  the two loaders against each other (every cut length, damaged texts, every allocation and read
+  failing; ASan/UBSan) and runs in CI. Used by the EOM3000 community firmware 2.1.1 for plugins
+  installed over the network.
 
 ## [v1.3.3-xb.1] - 2026-12-04
 

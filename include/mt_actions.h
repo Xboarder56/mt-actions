@@ -275,6 +275,52 @@ void mta_init_scope_from_plugin_vars(mta_plugin_t* plugin, mta_scope_t* scope);
  * The JSON tree is not retained; everything needed is copied.
  */
 void mta_load_plugin(mta_plugin_t** plugin, cJSON* root);
+
+/**
+ * @brief Where mta_load_plugin_stream() reads a plugin's JSON text from: a file, or memory.
+ */
+typedef struct mta_source {
+    /**
+     * Copies `size` bytes of the text, from byte `offset` on, to `buffer`, and returns how many
+     * it copied. The loader never asks for bytes past `size` below, so fewer than asked means
+     * the read failed. Offsets go forward and back.
+     */
+    size_t (*read)(void* user, size_t offset, void* buffer, size_t size);
+    void* user;
+    size_t size;      // length of the text in bytes
+    uint16_t max_depth; // deepest nesting of objects and arrays to accept (0: no limit)
+} mta_source_t;
+
+typedef enum mta_load_result {
+    MTA_LOAD_OK = 0,
+    /** No memory, or over a loader limit: where mta_load_plugin() gives no plugin either. */
+    MTA_LOAD_NOT_LOADED,
+    /** The source gave fewer bytes than asked. */
+    MTA_LOAD_READ_FAILED,
+    /**
+     * Not loaded by this loader: the text is not JSON this loader takes apart (not an object,
+     * malformed, nested deeper than max_depth), or a part of it could not be parsed (also for
+     * lack of memory). Parsing the whole text and mta_load_plugin() decide what it is.
+     */
+    MTA_LOAD_NOT_STREAMED,
+} mta_load_result_t;
+
+/**
+ * @brief Load a plugin from its JSON text, a part at a time.
+ *
+ * Gives the same plugin as parsing the whole text with cJSON_ParseWithLength() and passing the
+ * tree to mta_load_plugin(), but never holds the whole text or its whole tree: it reads one
+ * member of the top-level object at a time, and the "functions" and "events" objects one
+ * function or event at a time, parses that part with cJSON, loads it and frees it. The most it
+ * holds besides the plugin is the largest such part, as text and then as a tree.
+ *
+ * It accepts nothing mta_load_plugin() would not: every part is parsed by cJSON, and what lies
+ * between the parts is checked as cJSON checks it. A text it does not take (see
+ * MTA_LOAD_NOT_STREAMED) can still be given to the other loader.
+ *
+ * On anything but MTA_LOAD_OK, *plugin is NULL and nothing is left allocated.
+ */
+mta_load_result_t mta_load_plugin_stream(mta_plugin_t** plugin, const mta_source_t* source);
 void mta_plugin_free(mta_plugin_t* plugin);
 
 const char* mta_plugin_get_name(mta_plugin_t* plugin);

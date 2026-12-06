@@ -186,6 +186,17 @@ make -C test fwtest CJSON_DIR=/path/to/cJSON
 test/build/fwtest /path/to/eom-plugins/drivers/lovense/plugin.json
 ```
 
+```sh
+make -C test streamtest streamtest-arena CJSON_DIR=/path/to/cJSON
+test/build/streamtest /path/to/eom-plugins/*/*/dist/plugin.json     # and streamtest_arena
+```
+
+`streamtest` holds the part-by-part loader (`mta_load_plugin_stream()`) against the whole-tree
+loader: the two plugins written out in full must be the same, for each file given, the file cut
+at every length, 20,000 damaged copies of it (`-n` sets the number), and texts cJSON reads in
+ways of its own. It also fails every allocation and every read of a load in turn and checks that
+nothing is left allocated. It runs under ASan/UBSan.
+
 `fwtest` exercises the paths that only exist on the device (per-plugin event lock and re-entrant
 event queue, using a pthread FreeRTOS shim; driver instances; host-function permissions; missing
 return detection; `to` captures). If `CJSON_DIR` is omitted, the Makefile uses
@@ -257,9 +268,13 @@ Actions tab.
   `release_motor_control()`) is queued, up to 4 events with 4 args each, and runs right after the
   current handler. eom-plugins' `hw-api-smoke-test` trips over this: its queued `mode_set(0)`
   immediately undoes its own `lock_controls()`. The official firmware behaves the same way.
-* **Plugin load memory.** The firmware's loader (`action_manager.c`, not part of this library)
-  parses the whole `plugin.json` into a cJSON tree. Large plugins need several times their file
-  size in free heap while loading.
+* **Plugin load memory.** `mta_load_plugin()` takes the whole `plugin.json` as a cJSON tree, so
+  a large plugin needs several times its file size in free heap while loading (the text, then
+  the tree). `mta_load_plugin_stream()` reads the text through a callback instead and parses one
+  member at a time (one function or event at a time), which needs the plugin itself plus its
+  largest part. Both give the same plugin: every part is still parsed by cJSON, and both run the
+  same loading steps in the same order (`mta_parse.c`). The part-by-part loader is not part of
+  the upstream runtime; it is this fork's own.
 * **Comparison builtins.** `eq`, `gt` and the other comparisons set `_` and also return 0 (true)
   or 1 (false). A bare comparison used as a statement in a function body therefore ends that body
   when false, because a status of 1 is treated as `return`.

@@ -36,6 +36,12 @@ jobs:
       - name: The same with the load arena (MTA_LOAD_ARENA=1)
         run: test/build/fwtest_arena /tmp/eom-plugins/drivers/lovense/plugin.json
 
+      - name: Part-by-part loader against the whole-tree loader (both builds, ASan/UBSan)
+        run: |
+          make -C test CJSON_DIR=/tmp/cjson streamtest streamtest-arena
+          test/build/streamtest -n 2000 /tmp/eom-plugins/*/*/plugin.json
+          test/build/streamtest_arena -n 2000 /tmp/eom-plugins/*/*/plugin.json
+
   differential:
     name: Differential test vs official runtime
     runs-on: ubuntu-latest

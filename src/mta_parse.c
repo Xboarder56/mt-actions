@@ -493,12 +493,19 @@ static void load_abandon(mta_plugin_t* plugin) {
     free(plugin);
 }
 
-void mta_load_plugin(mta_plugin_t** out, cJSON* root) {
-    if (out == NULL || root == NULL) return;
+// The members of a plugin's top-level object that the loader reads, in the order it reads them.
+// The order is part of the result: string ids are handed out as the texts are met.
+const char* const MTA_LOAD_SECTION_KEYS[MTA_LOAD_SECTION_COUNT] = {
+    [MTA_LOAD_DISPLAY_NAME] = "display_name", [MTA_LOAD_NAME] = "name",
+    [MTA_LOAD_TYPE] = "type",                 [MTA_LOAD_DESCRIPTION] = "description",
+    [MTA_LOAD_PERMISSIONS] = "permissions",   [MTA_LOAD_CONFIG] = "config",
+    [MTA_LOAD_MATCH] = "match",               [MTA_LOAD_FUNCTIONS] = "functions",
+    [MTA_LOAD_VARIABLES] = "variables",       [MTA_LOAD_EVENTS] = "events",
+};
 
-    *out = NULL;
+mta_plugin_t* mta_load_begin(void) {
     mta_plugin_t* plugin = calloc(1, sizeof(mta_plugin_t));
-    if (plugin == NULL) return;
+    if (plugin == NULL) return NULL;
 
     mta_plugin_init(plugin);
 
@@ -507,119 +514,146 @@ void mta_load_plugin(mta_plugin_t** out, cJSON* root) {
     plugin->strings.arena = &plugin->arena;
 #endif
 
-    cJSON* item = cJSON_GetObjectItem(root, "display_name");
-
     // String id 0 is always "", so a 0 id means "unset".
     mta_string_intern(&plugin->strings, "");
+    return plugin;
+}
 
-    const char* display_name = "<untitled>";
-    if (cJSON_IsString(item) && item->valuestring != NULL) display_name = item->valuestring;
-    plugin->display_name = mta_string_intern(&plugin->strings, display_name);
-
-    item = cJSON_GetObjectItem(root, "name");
-    if (item != NULL && cJSON_IsString(item)) plugin->name = load_strdup(plugin, item->valuestring);
-
-    item = cJSON_GetObjectItem(root, "type");
-    if (item != NULL && cJSON_IsString(item)) plugin->type = load_strdup(plugin, item->valuestring);
-
-    item = cJSON_GetObjectItem(root, "description");
-    if (item != NULL && cJSON_IsString(item)) {
-        plugin->description = load_strdup(plugin, item->valuestring);
+void mta_load_section(mta_plugin_t* plugin, mta_load_section_t section, cJSON* item) {
+    switch (section) {
+    case MTA_LOAD_DISPLAY_NAME: {
+        const char* display_name = "<untitled>";
+        if (cJSON_IsString(item) && item->valuestring != NULL) display_name = item->valuestring;
+        plugin->display_name = mta_string_intern(&plugin->strings, display_name);
+        break;
     }
 
-    item = cJSON_GetObjectItem(root, "permissions");
-    if (item != NULL && cJSON_IsArray(item)) {
-        plugin->permissions = cJSON_Duplicate(item, 1);
-        if (plugin->permissions == NULL) plugin->load_failed = true;
-    }
-
-    item = cJSON_GetObjectItem(root, "config");
-    if (item != NULL && cJSON_IsObject(item)) {
-        plugin->config_schema = load_config_schema(item, &plugin->load_failed);
-    }
-
-    item = cJSON_GetObjectItem(root, "match");
-    if (item != NULL) {
-        mta_match_t* match = load_match(plugin, item);
-        if (match != NULL) plugin->match = match;
-    }
-
-    item = cJSON_GetObjectItem(root, "functions");
-    if (item != NULL && cJSON_IsObject(item)) {
-        size_t count = 0;
-        for (cJSON* fn = item->child; fn != NULL; fn = fn->next) count++;
-
-        if (count > UINT16_MAX) {
-            MTA_LOGW(TAG, "%u functions, at most %u", (unsigned)count, UINT16_MAX);
-            plugin->load_failed = true;
-        } else if (count != 0) {
-            plugin->functions = load_alloc(plugin, count * sizeof(mta_function_def_t));
-
-            if (plugin->functions == NULL) {
-                plugin->function_count = 0;
-                plugin->function_capacity = 0;
-            } else {
-                plugin->function_count = count;
-                plugin->function_capacity = count;
-
-                uint16_t i = 0;
-                for (cJSON* fn = item->child; fn != NULL; fn = fn->next, i++) {
-                    mta_function_def_t* def = &plugin->functions[i];
-                    def->name = mta_string_intern(&plugin->strings, fn->string);
-                    def->reserved = 0;
-                    mta_parse_callable_body(
-                        plugin,
-                        fn,
-                        &def->actions,
-                        &def->action_count,
-                        &def->locals,
-                        &def->params,
-                        &def->param_count
-                    );
-                }
-            }
+    case MTA_LOAD_NAME:
+        if (item != NULL && cJSON_IsString(item)) {
+            plugin->name = load_strdup(plugin, item->valuestring);
         }
-    }
+        break;
 
-    item = cJSON_GetObjectItem(root, "variables");
-    if (item != NULL) mta_load_variables(plugin, item);
-
-    item = cJSON_GetObjectItem(root, "events");
-    if (item != NULL && cJSON_IsObject(item)) {
-        size_t count = 0;
-        for (cJSON* evt = item->child; evt != NULL; evt = evt->next) count++;
-
-        if (count > UINT16_MAX) {
-            MTA_LOGW(TAG, "%u events, at most %u", (unsigned)count, UINT16_MAX);
-            plugin->load_failed = true;
-        } else if (count != 0) {
-            plugin->events = load_alloc(plugin, count * sizeof(mta_event_def_t));
-
-            if (plugin->events == NULL) {
-                plugin->event_count = 0;
-                plugin->event_capacity = 0;
-            } else {
-                plugin->event_count = count;
-                plugin->event_capacity = count;
-
-                uint16_t i = 0;
-                for (cJSON* evt = item->child; evt != NULL; evt = evt->next, i++) {
-                    mta_event_def_t* def = &plugin->events[i];
-                    def->name = mta_string_intern(&plugin->strings, evt->string);
-                    mta_parse_callable_body(
-                        plugin,
-                        evt,
-                        &def->actions,
-                        &def->action_count,
-                        &def->locals,
-                        &def->params,
-                        &def->param_count
-                    );
-                }
-            }
+    case MTA_LOAD_TYPE:
+        if (item != NULL && cJSON_IsString(item)) {
+            plugin->type = load_strdup(plugin, item->valuestring);
         }
+        break;
+
+    case MTA_LOAD_DESCRIPTION:
+        if (item != NULL && cJSON_IsString(item)) {
+            plugin->description = load_strdup(plugin, item->valuestring);
+        }
+        break;
+
+    case MTA_LOAD_PERMISSIONS:
+        if (item != NULL && cJSON_IsArray(item)) {
+            plugin->permissions = cJSON_Duplicate(item, 1);
+            if (plugin->permissions == NULL) plugin->load_failed = true;
+        }
+        break;
+
+    case MTA_LOAD_CONFIG:
+        if (item != NULL && cJSON_IsObject(item)) {
+            plugin->config_schema = load_config_schema(item, &plugin->load_failed);
+        }
+        break;
+
+    case MTA_LOAD_MATCH:
+        if (item != NULL) {
+            mta_match_t* match = load_match(plugin, item);
+            if (match != NULL) plugin->match = match;
+        }
+        break;
+
+    case MTA_LOAD_VARIABLES:
+        if (item != NULL) mta_load_variables(plugin, item);
+        break;
+
+    default:
+        // The functions and events go member by member: mta_load_callables_begin().
+        break;
+    }
+}
+
+bool mta_load_callables_begin(mta_plugin_t* plugin, mta_load_section_t section, size_t count) {
+    bool functions = section == MTA_LOAD_FUNCTIONS;
+
+    if (count > UINT16_MAX) {
+        MTA_LOGW(
+            TAG, "%u %s, at most %u", (unsigned)count, functions ? "functions" : "events", UINT16_MAX
+        );
+        plugin->load_failed = true;
+        return false;
     }
 
+    if (count == 0) return false;
+
+    if (functions) {
+        plugin->functions = load_alloc(plugin, count * sizeof(mta_function_def_t));
+
+        if (plugin->functions == NULL) {
+            plugin->function_count = 0;
+            plugin->function_capacity = 0;
+            return false;
+        }
+
+        plugin->function_count = count;
+        plugin->function_capacity = count;
+    } else {
+        plugin->events = load_alloc(plugin, count * sizeof(mta_event_def_t));
+
+        if (plugin->events == NULL) {
+            plugin->event_count = 0;
+            plugin->event_capacity = 0;
+            return false;
+        }
+
+        plugin->event_count = count;
+        plugin->event_capacity = count;
+    }
+
+    return true;
+}
+
+void mta_load_callable(
+    mta_plugin_t* plugin, mta_load_section_t section, uint16_t index, cJSON* member
+) {
+    if (section == MTA_LOAD_FUNCTIONS) {
+        mta_function_def_t* def = &plugin->functions[index];
+        def->name = mta_string_intern(&plugin->strings, member->string);
+        def->reserved = 0;
+        mta_parse_callable_body(
+            plugin,
+            member,
+            &def->actions,
+            &def->action_count,
+            &def->locals,
+            &def->params,
+            &def->param_count
+        );
+    } else {
+        mta_event_def_t* def = &plugin->events[index];
+        def->name = mta_string_intern(&plugin->strings, member->string);
+        mta_parse_callable_body(
+            plugin,
+            member,
+            &def->actions,
+            &def->action_count,
+            &def->locals,
+            &def->params,
+            &def->param_count
+        );
+    }
+}
+
+void mta_load_discard(mta_plugin_t* plugin) {
+    plugin->strings.arena = NULL;
+    mta_plugin_free(plugin);
+    free(plugin);
+}
+
+mta_plugin_t* mta_load_finish(mta_plugin_t* plugin) {
     // Pre-intern names the runtime always needs so they live in the persistent part of the pool.
     mta_string_intern(&plugin->strings, MTA_RETURN_VAR);
     mta_string_intern(&plugin->strings, MTA_STATUS_VAR);
@@ -637,7 +671,7 @@ void mta_load_plugin(mta_plugin_t** out, cJSON* root) {
 
     if (load_incomplete(plugin)) {
         load_abandon(plugin);
-        return;
+        return NULL;
     }
 
     // No more persistent strings. Their texts never move or get freed before the plugin, unlike
@@ -688,10 +722,40 @@ void mta_load_plugin(mta_plugin_t** out, cJSON* root) {
 
     if (plugin->config_schema != NULL && !config_build(plugin, NULL)) {
         load_abandon(plugin);
-        return;
+        return NULL;
     }
 
-    *out = plugin;
+    return plugin;
+}
+
+void mta_load_plugin(mta_plugin_t** out, cJSON* root) {
+    if (out == NULL || root == NULL) return;
+
+    *out = NULL;
+    mta_plugin_t* plugin = mta_load_begin();
+    if (plugin == NULL) return;
+
+    for (int section = 0; section < MTA_LOAD_SECTION_COUNT; section++) {
+        cJSON* item = cJSON_GetObjectItem(root, MTA_LOAD_SECTION_KEYS[section]);
+
+        if (section != MTA_LOAD_FUNCTIONS && section != MTA_LOAD_EVENTS) {
+            mta_load_section(plugin, section, item);
+            continue;
+        }
+
+        if (item == NULL || !cJSON_IsObject(item)) continue;
+
+        size_t count = 0;
+        for (cJSON* member = item->child; member != NULL; member = member->next) count++;
+        if (!mta_load_callables_begin(plugin, section, count)) continue;
+
+        uint16_t i = 0;
+        for (cJSON* member = item->child; member != NULL; member = member->next, i++) {
+            mta_load_callable(plugin, section, i, member);
+        }
+    }
+
+    *out = mta_load_finish(plugin);
 }
 
 /**

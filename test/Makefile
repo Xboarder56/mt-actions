@@ -28,3 +28,19 @@ fwtest-arena: build/fwtest_arena
 build/mta_host_rtos: mta_host.c rtos_shim.h ../src/*.c ../include/*.h
 	mkdir -p build
 	$(CC) $(CFLAGS) -DMTA_RTOS_SHIM='"rtos_shim.h"' -I. -I../include -I$(CJSON_DIR) ../src/*.c mta_host.c $(CJSON_DIR)/cJSON.c -lpthread -o $@
+
+# The part-by-part loader against the whole-tree loader (stream_test.c), with every allocation
+# counted: the sources are built with malloc and friends renamed (stream_alloc.h).
+STREAM_RENAMES = -Dmalloc=st_malloc -Dcalloc=st_calloc -Drealloc=st_realloc -Dfree=st_free -Dstrdup=st_strdup -include $(CURDIR)/stream_alloc.h
+STREAM_SAN ?= -fsanitize=address,undefined -fno-sanitize-recover=undefined
+
+build/streamtest build/streamtest_arena: stream_test.c stream_alloc.c stream_alloc.h ../src/*.c ../include/*.h
+	rm -rf $@.o && mkdir -p $@.o
+	cd $@.o && $(CC) $(CFLAGS) $(STREAM_SAN) $(STREAM_FLAGS) $(STREAM_RENAMES) -I$(CURDIR)/../include -I$(CJSON_DIR) -c $(CURDIR)/../src/*.c $(CURDIR)/stream_test.c $(CJSON_DIR)/cJSON.c
+	$(CC) $(CFLAGS) $(STREAM_SAN) -c stream_alloc.c -o $@.o/stream_alloc.o
+	$(CC) $(CFLAGS) $(STREAM_SAN) $@.o/*.o -lm -o $@
+
+build/streamtest_arena: STREAM_FLAGS = -DMTA_LOAD_ARENA=1
+
+streamtest: build/streamtest
+streamtest-arena: build/streamtest_arena

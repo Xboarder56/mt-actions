@@ -326,6 +326,54 @@ struct mta_scope {
     struct mta_scope* parent;   // +0x18
 };
 
+/**
+ * The steps of loading a plugin, shared by the two loaders: mta_load_plugin() (the whole parsed
+ * JSON) and mta_load_plugin_stream() (a part at a time). Both call the same steps in the same
+ * order with the same items, so they give the same plugin.
+ */
+typedef enum mta_load_section {
+    MTA_LOAD_DISPLAY_NAME = 0,
+    MTA_LOAD_NAME,
+    MTA_LOAD_TYPE,
+    MTA_LOAD_DESCRIPTION,
+    MTA_LOAD_PERMISSIONS,
+    MTA_LOAD_CONFIG,
+    MTA_LOAD_MATCH,
+    MTA_LOAD_FUNCTIONS,
+    MTA_LOAD_VARIABLES,
+    MTA_LOAD_EVENTS,
+    MTA_LOAD_SECTION_COUNT,
+} mta_load_section_t;
+
+/** The member of the top-level object each section is read from. */
+extern const char* const MTA_LOAD_SECTION_KEYS[MTA_LOAD_SECTION_COUNT];
+
+/** A new, empty plugin to load into. NULL if there is no memory. */
+mta_plugin_t* mta_load_begin(void);
+
+/**
+ * Reads one section from its member, as cJSON_GetObjectItem() gives it (NULL if there is none).
+ * Does nothing for the functions and events, which go member by member (below).
+ */
+void mta_load_section(mta_plugin_t* plugin, mta_load_section_t section, cJSON* item);
+
+/**
+ * Makes room for the `count` members of the functions or events object. False if there is
+ * nothing to read: none, too many, or no memory (the last two fail the load).
+ */
+bool mta_load_callables_begin(mta_plugin_t* plugin, mta_load_section_t section, size_t count);
+
+/** Reads function or event number `index` from its member (`member->string` is its name). */
+void mta_load_callable(
+    mta_plugin_t* plugin, mta_load_section_t section, uint16_t index, cJSON* member
+);
+
+/** Ends the load. Gives the plugin, or frees it and gives NULL (no memory, or over a limit). */
+mta_plugin_t* mta_load_finish(mta_plugin_t* plugin);
+
+/** Frees a plugin whose load is given up before mta_load_finish(). */
+void mta_load_discard(mta_plugin_t* plugin);
+
 /** Creates the driver instance list lock. Called once from mta_init_builtins(). */
 void mta_driver_init_lock(void);
 

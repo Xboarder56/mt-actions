@@ -75,7 +75,7 @@ structures.
 | Firmware `v2.1.0-rc.1` builds with this library | Yes |
 | Behavior vs official runtime, all 10 eom-plugins (20 scenarios) | Identical traces |
 | Behavior vs official runtime, edge-case suites (~230k trace lines) | Identical* |
-| Firmware-only paths (event lock / re-entrant queue, driver instances and their lifetime, permissions, settings schema, load arena, load limits, nesting limit) | 140/140 host tests; 142/142 with `MTA_LOAD_ARENA=1` (`make -C test fwtest-arena`) |
+| Firmware-only paths (event lock / re-entrant queue, driver instances and their lifetime, permissions, settings schema, load arena, load limits, nesting limit) | 141/141 host tests; 143/143 with `MTA_LOAD_ARENA=1` (`make -C test fwtest-arena`) |
 | Machine code vs official image (98 functions) | 45 identical, ~82% mean similarity |
 | Generated `plugin-api.json` vs published `api/edge-o-matic/eom3k/2.1.0-rc.1.json` | Byte-identical |
 | Generated core descriptor (`gen_plugin_api.py --core`) vs published `api/core/1.3.3.json` | Byte-identical |

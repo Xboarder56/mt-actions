@@ -12,7 +12,7 @@ differences from Maus-Tec's runtime.
 - Builds for ESP-IDF 6.1 (and 5.x): the three `int32_t` values printed with `%d` use `PRId32`.
   The IDF 5+ toolchains make `int32_t` a `long` and treat the format warning as an error; on
   IDF 4.4 `PRId32` is still `%d`, so the 4.4 build is unchanged. CI gains an IDF 6.1 link test
-  (`test/idf61`, PlatformIO `espressif32 @ 8.0.0`); an IDF 6 firmware takes cJSON from the
+  (`test/idf61`, PlatformIO `espressif32 @ 9.0.0`, ESP-IDF 6.1.1); an IDF 6 firmware takes cJSON from the
   component registry (`espressif/cjson`), as `test/idf61/src/idf_component.yml` does.
 
 ### Added

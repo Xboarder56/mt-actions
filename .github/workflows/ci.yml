@@ -90,7 +90,7 @@ jobs:
           path: /tmp/diff-*/
 
   idf61:
-    # The library built for ESP-IDF 6.1 (PlatformIO espressif32 8.0.0, GCC 15.2), where int32_t is
+    # The library built for ESP-IDF 6.1 (PlatformIO espressif32 9.0.0, ESP-IDF 6.1.1, GCC 15.2), where int32_t is
     # long and format warnings are errors. cJSON comes from the component registry, as IDF 6 no
     # longer ships it. The IDF 4.4 line is the firmware job below.
     name: Build for ESP-IDF 6.1

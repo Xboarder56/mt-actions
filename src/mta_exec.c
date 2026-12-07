@@ -40,11 +40,11 @@ typedef struct {
     mta_deferred_t entries[MTA_DEFERRED_MAX];
 } mta_deferred_list_t;
 
-// Task-local (FreeRTOS on the ESP32 keeps these on each task's stack: 12 bytes a task). Only the
+// Task-local (FreeRTOS on the ESP32 keeps these on each task's stack: 16 bytes a task). Only the
 // task itself reads or writes its own, so no lock.
 static __thread uint16_t _task_depth;             // handlers of any plugin running on this task
 static __thread bool _task_draining;              // run_deferred() is running on this task
-static __thread uint16_t _task_dropped;           // deferred calls dropped since the last run
+static __thread uint32_t _task_dropped;           // deferred calls dropped since the last run
 static __thread mta_deferred_list_t* _task_deferred; // allocated by the first one kept
 
 bool mta_defer_dispatch(mta_deferred_fn_t fn, const char* event, int arg) {
@@ -71,24 +71,15 @@ bool mta_defer_dispatch(mta_deferred_fn_t fn, const char* event, int arg) {
     return true;
 }
 
-static void run_deferred(void);
-
-void mta_dispatch_begin(void) {
-    _task_depth++;
-}
-
-void mta_dispatch_end(void) {
-    if (_task_depth != 0) _task_depth--;
-    run_deferred();
-}
-
 /**
- * Makes the calls kept by mta_defer_dispatch(), once the task's outermost handler has returned:
- * one after another, at most MTA_DEFERRED_BUDGET of them, those kept meanwhile included (each
- * call runs handlers, which may keep more). Each handler those calls run returns to depth 0 and
- * calls this again: the flag makes that a no-op, so the calls never nest.
+ * Makes the calls kept by mta_defer_dispatch(), once the task's outermost handler (of `plugin`,
+ * named in the warning) has returned: one after another, at most MTA_DEFERRED_BUDGET of them,
+ * those kept meanwhile included (each call runs handlers, which may keep more). Each handler
+ * those calls run returns to depth 0 and calls this again: the flag makes that a no-op, so the
+ * calls never nest. Called from the outermost handler's own return, so a host loop over plugins
+ * has these made before its next plugin runs.
  */
-static void run_deferred(void) {
+static void run_deferred(const mta_plugin_t* plugin) {
     if (_task_depth != 0 || _task_draining) return;
     if (_task_deferred == NULL && _task_dropped == 0) return;
 
@@ -115,9 +106,10 @@ static void run_deferred(void) {
         list = _task_deferred;
         MTA_LOGW(
             TAG,
-            "events raised from plugin handlers: made %d, dropped %u (first '%s')",
+            "events raised from plugin handlers, after '%s': made %d, dropped %lu (first '%s')",
+            plugin != NULL && plugin->name != NULL ? plugin->name : "?",
             ran,
-            (unsigned)_task_dropped,
+            (unsigned long)_task_dropped,
             list != NULL && list->first_dropped[0] != '\0' ? list->first_dropped : "?"
         );
         _task_dropped = 0;
@@ -530,7 +522,7 @@ int mta_call_plugin_function_scope(
             mta_scope_free(&scope);
             mta_string_pool_truncate(&plugin->strings, plugin->base_string_count);
             _task_depth--;
-            run_deferred();
+            run_deferred(plugin);
             return ret;
         }
     }
@@ -1315,10 +1307,10 @@ static void drain_pending(mta_plugin_t* plugin) {
     if (plugin->pending_dropped != 0) {
         // The hint read unlocked; the count is the lock holder's.
         xSemaphoreTake(plugin->lock, portMAX_DELAY);
-        uint16_t more = plugin->pending_dropped > 1 ? plugin->pending_dropped - 1 : 0;
+        uint32_t more = plugin->pending_dropped > 1 ? plugin->pending_dropped - 1 : 0;
         plugin->pending_dropped = 0;
         xSemaphoreGive(plugin->lock);
-        if (more != 0) MTA_LOGW(TAG, "... and %u more re-entrant events dropped", (unsigned)more);
+        if (more != 0) MTA_LOGW(TAG, "... and %lu more re-entrant events dropped", (unsigned long)more);
     }
 
     if (dropped != 0) {
@@ -1496,7 +1488,7 @@ static int invoke_event(
     notify(plugin, MTA_ACTION_EVENT_EXIT, event, ret);
     // With no lock held: the outermost handler of this task (and its plugin's queued events)
     // has returned. A queued one returns into drain_pending(), whose caller comes here after.
-    if (!queued) run_deferred();
+    if (!queued) run_deferred(plugin);
     return ret;
 }
 

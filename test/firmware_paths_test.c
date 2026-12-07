@@ -1097,8 +1097,8 @@ static uintptr_t _reraise_second, _reraise_lowest;
  * included. Stops after 300 calls, so that without a limit it fails a check, not the stack.
  */
 static int h_reraise(mta_plugin_t* p, mta_scope_t* s, mta_arg_t* a, uint8_t n) {
-    char here;
-    uintptr_t at = (uintptr_t)&here;
+    // The frame, not a local: with ASan a local can live on a separate "fake" stack.
+    uintptr_t at = (uintptr_t)__builtin_frame_address(0);
     if (++_reraises == 2) _reraise_second = at;
     if (_reraise_lowest == 0 || at < _reraise_lowest) _reraise_lowest = at;
     if (_reraises < 300) fire(p, s, "mode_set", _reraises, NULL);
@@ -1202,10 +1202,6 @@ static int h_raise_b(mta_plugin_t* p, mta_scope_t* s, mta_arg_t* a, uint8_t n) {
     return mta_return_void(p, s);
 }
 
-/**
- * Runs `test` in a child process, so that a stack overflow (the runtime without its limits) is
- * one failed check, not the end of the run.
- */
 // ---- events the host sends to every plugin, raised from a handler ---------------------------
 
 /*
@@ -1213,6 +1209,8 @@ static int h_raise_b(mta_plugin_t* p, mta_scope_t* s, mta_arg_t* a, uint8_t n) {
  * that raised it. request_motor_control (h_rmc) sets the output mode, which sends mode_set that
  * way. Each plugin's handler then started every other plugin afresh: 2 plugins ran 612 handlers,
  * 4 about 2 million, the stack growing by each. x_dispatch defers as the firmware does now.
+ * Stack depths are frame addresses (__builtin_frame_address): with ASan, locals can live on a
+ * separate "fake" stack, where their addresses say nothing about the real one.
  */
 #define XP_MAX 4
 static mta_plugin_t* _xp[XP_MAX];
@@ -1226,14 +1224,11 @@ static int _x_seen_done[XP_MAX]; // _x_done when each plugin's mode_set ran
 
 static void x_dispatch(const char* event, int arg) {
     if (mta_defer_dispatch(x_dispatch, event, arg)) return;
-    mta_dispatch_begin();
     for (int i = 0; i < _xn; i++) fire(_xp[i], _xs[i], event, arg, NULL);
-    mta_dispatch_end();
 }
 
 static int h_rmc(mta_plugin_t* p, mta_scope_t* s, mta_arg_t* a, uint8_t n) {
-    char here;
-    uintptr_t at = (uintptr_t)&here;
+    uintptr_t at = (uintptr_t)__builtin_frame_address(0);
     if (_x_lowest == 0 || at < _x_lowest) _x_lowest = at;
     // A stop far past any bound checked, so that without one a check fails, not the stack.
     if (++_xruns < 100000) x_dispatch("mode_set", 1);
@@ -1296,44 +1291,78 @@ static void capture_stdout(void (*fn)(void), char* out, size_t size) {
 }
 
 static void x_dispatch_first(void) {
-    char here;
-    _x_top = (uintptr_t)&here;
+    _x_top = (uintptr_t)__builtin_frame_address(0);
     x_dispatch("mode_set", 0);
 }
 
-static void cross_ping_pong(int n) {
-    alarm(20);
+/** Handler runs and stack used by n plugins answering each other's mode_set. */
+static long cross_ping_pong(int n) {
     x_load(n, "{\"name\":\"x%d\",\"events\":{\"mode_set\":[{\"rmc\":[]}]}}");
-    char out[4096];
+    char out[8192];
     capture_stdout(x_dispatch_first, out, sizeof(out));
-    alarm(0);
     long stack = (long)(_x_top - _x_lowest);
     printf("  %d plugins: %ld handler runs, %ld bytes of stack\n", n, _xruns, stack);
-    // The first dispatch's n, then MTA_DEFERRED_BUDGET deferred ones of n each.
-    CHECK(_xruns == (long)n * (1 + MTA_DEFERRED_BUDGET), "%d plugins: %ld runs, %d expected", n,
-          _xruns, n * (1 + MTA_DEFERRED_BUDGET));
-    // One handler inside the dispatch inside run_deferred: not one more for each plugin.
-    CHECK(stack < 2048, "%d plugins: %ld bytes of stack", n, stack);
+    // Each plugin's handler in the first dispatch: itself, then MTA_DEFERRED_BUDGET deferred
+    // dispatches of n handlers each, made when it returns (before the next plugin's).
+    long expected = (long)n * (1 + MTA_DEFERRED_BUDGET * n);
+    CHECK(_xruns == expected, "%d plugins: %ld runs, %ld expected", n, _xruns, expected);
+    // One warning per outermost handler that left calls over the budget, naming its plugin.
     char made[64];
-    snprintf(made, sizeof(made), "made %d, dropped", MTA_DEFERRED_BUDGET);
-    CHECK(count_of(out, "LOG W") == 1 && strstr(out, made) && strstr(out, "(first 'mode_set')"),
-          "%d plugins: one warning:\n%.400s", n, out);
+    snprintf(made, sizeof(made), "after 'x0': made %d, dropped", MTA_DEFERRED_BUDGET);
+    CHECK(count_of(out, "LOG W") == n && strstr(out, made) && strstr(out, "(first 'mode_set')"),
+          "%d plugins: one warning per plugin:\n%.600s", n, out);
+    x_free();
+
     // Nothing left over: the next dispatch from outside a handler runs at once, and once.
     _xruns = 0;
-    for (int i = 0; i < n; i++) {
-        mta_plugin_free(_xp[i]);
-        free(_xp[i]);
-        mta_scope_destroy(_xs[i]);
-    }
     x_load(n, "{\"name\":\"x%d\",\"events\":{\"mode_set\":[{\"xprobe\":[]}]}}");
     x_dispatch("mode_set", 0);
     for (int i = 0; i < n; i++) CHECK(_x_runs_of[i] == 1, "%d plugins: plugin %d ran %d times", n, i, _x_runs_of[i]);
     x_free();
+    return stack;
 }
 
-static void test_cross_ping_pong_2(void) { cross_ping_pong(2); }
-static void test_cross_ping_pong_3(void) { cross_ping_pong(3); }
-static void test_cross_ping_pong_4(void) { cross_ping_pong(4); }
+static void test_cross_ping_pong(void) {
+    alarm(20);
+    long stack[XP_MAX + 1] = { 0 };
+    for (int n = 1; n <= XP_MAX; n++) stack[n] = cross_ping_pong(n);
+    alarm(0);
+    // The deferred dispatches run one after another: the stack is the same whatever the number of
+    // plugins (without the deferral: about 1 KB more per plugin on this host, 2.7 KB on the ESP32).
+    CHECK(stack[XP_MAX] - stack[1] < 256, "stack grows with the plugins: %ld bytes for 1, %ld for %d",
+          stack[1], stack[XP_MAX], XP_MAX);
+}
+
+/**
+ * The host's loop over plugins: X's tick gives up the motor (mode_set raised, deferred), Y's tick
+ * comes next in the same loop. Y must have had mode_set before its tick runs, as when the
+ * dispatch was made at once; deferring it to the end of the loop let Y act on the old mode
+ * (post-orgasm-torture taking the motor that smart-lock had just released).
+ */
+static int _y_mode_set_before_tick = -1;
+
+static int h_ytick(mta_plugin_t* p, mta_scope_t* s, mta_arg_t* a, uint8_t n) {
+    _y_mode_set_before_tick = _x_runs_of[1];
+    return mta_return_void(p, s);
+}
+
+static void test_fanout_order(void) {
+    const char* json[2] = {
+        "{\"name\":\"x\",\"events\":{\"tick\":[{\"rmc_once\":[]}],\"mode_set\":[{\"xprobe\":[]}]}}",
+        "{\"name\":\"y\",\"events\":{\"tick\":[{\"ytick\":[]}],\"mode_set\":[{\"xprobe\":[]}]}}",
+    };
+    _xn = 2;
+    for (int i = 0; i < 2; i++) {
+        _xp[i] = load(json[i]);
+        _xs[i] = scope_for(_xp[i]);
+    }
+    memset(_x_runs_of, 0, sizeof(_x_runs_of));
+    _y_mode_set_before_tick = -1;
+    x_dispatch("tick", 0);
+    CHECK(_y_mode_set_before_tick == 1, "y's tick ran after %d mode_set, 1 expected", _y_mode_set_before_tick);
+    CHECK(_x_runs_of[0] == 1 && _x_runs_of[1] == 1, "mode_set ran %d and %d times", _x_runs_of[0], _x_runs_of[1]);
+    x_free();
+}
 
 /**
  * One handler raising it once (no ping-pong): every plugin, the raising one included, gets the
@@ -1388,6 +1417,10 @@ static int h_rmc_once(mta_plugin_t* p, mta_scope_t* s, mta_arg_t* a, uint8_t n) 
     return mta_return_void(p, s);
 }
 
+/**
+ * Runs `test` in a child process, so that a stack overflow (the runtime without its limits) is
+ * one failed check, not the end of the run.
+ */
 static void in_child(const char* name, void (*test)(void)) {
     printf("%s\n", name);
     fflush(stdout);
@@ -1440,6 +1473,7 @@ int main(int argc, char** argv) {
     mta_register_system_function("rmc_once", h_rmc_once, NULL);
     mta_register_system_function("xprobe", h_xprobe, NULL);
     mta_register_system_function("xmark", h_xmark, NULL);
+    mta_register_system_function("ytick", h_ytick, NULL);
     mta_register_system_function("raise_a", h_raise_a, NULL);
     mta_register_system_function("raise_b", h_raise_b, NULL);
     mta_register_event("arousal_change", "arousal:read");
@@ -1465,9 +1499,8 @@ int main(int argc, char** argv) {
     in_child("queued events: two handlers raising each other's", test_event_ping_pong_pair);
     in_child("queued events: mode_set ping-pong ends by itself", test_event_ping_pong_ends);
     in_child("deferred dispatch: once to each plugin, after the raising handler", test_deferred_once_after_handler);
-    in_child("deferred dispatch: 2 plugins answering each other", test_cross_ping_pong_2);
-    in_child("deferred dispatch: 3 plugins answering each other", test_cross_ping_pong_3);
-    in_child("deferred dispatch: 4 plugins answering each other", test_cross_ping_pong_4);
+    in_child("deferred dispatch: 1 to 4 plugins answering each other", test_cross_ping_pong);
+    in_child("deferred dispatch: the next plugin in the loop sees the event first", test_fanout_order);
 
     printf("%d/%d checks passed\n", _checks - _fails, _checks);
     return _fails ? 1 : 0;

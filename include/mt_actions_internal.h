@@ -72,7 +72,8 @@ _Static_assert(MTA_EXEC_DEPTH_MAX > 0 && MTA_EXEC_DEPTH_MAX < 255,
  * most of them it then makes, those they defer in turn included. One plugin's handler that makes
  * the firmware dispatch an event to every plugin (request_motor_control: mode_set) is one call;
  * if their handlers do the same, each run adds one per plugin, and past the budget the rest is
- * dropped with one warning. MTA_DEFERRED_NAME_MAX: longest event name kept, with its NUL.
+ * dropped with one warning. A full list drops the newest. MTA_DEFERRED_NAME_MAX: longest event
+ * name kept, with its NUL.
  */
 #define MTA_DEFERRED_MAX 8
 #define MTA_DEFERRED_BUDGET 16
@@ -360,7 +361,7 @@ struct mta_plugin {
     // Re-entrant events dropped (queue full, or no memory) since the last drain: the first is
     // logged at once, the others counted and logged as one line when the queue is next drained.
     // Lock holder only, as the queue.
-    uint16_t pending_dropped;
+    uint32_t pending_dropped;
 };
 
 struct mta_scope {

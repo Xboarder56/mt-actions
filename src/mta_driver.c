@@ -224,15 +224,14 @@ int mta_driver_instance_dispatch_all(const char* event, int arg) {
     uint32_t below = UINT32_MAX;
     mta_driver_instance_t* instance;
 
-    // What the instances' handlers defer (mta_defer_dispatch) runs once, after all of them.
-    mta_dispatch_begin();
+    // What an instance's handler defers (mta_defer_dispatch) runs when that handler returns,
+    // before the next instance's: invoke_event() does it for the outermost handler.
     while ((instance = walk_next(&below, event)) != NULL) {
         mta_arg_t value = { 0 };
         value.val.i = arg;
         if (invoke(instance, event, &value, NULL) == 0) handled++;
         mta_driver_instance_unpin(instance);
     }
-    mta_dispatch_end();
 
     return handled;
 }

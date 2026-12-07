@@ -445,26 +445,21 @@ typedef void (*mta_deferred_fn_t)(const char* event, int arg);
  * other's event (each run starts every other plugin afresh: the stack and the number of runs
  * grow without bound). So it is kept, and `fn(event, arg)` is called on this task once its
  * outermost handler has returned (and the events queued for its plugin have run), after the
- * locks are given back: the other plugins see the event after the handler that raised it, as
- * the raising plugin itself already does.
+ * locks are given back. Every plugin, the raising one included, then sees the event after the
+ * handler that raised it, and before the host's dispatch it was in goes on to the next plugin:
+ * in a loop over plugins, the next plugin's handler sees the state the event announced (a
+ * plugin that gives up the motor in its tick: the next plugin's tick runs after its mode_set).
  *
  * Those calls run one after another, never inside each other: at most MTA_DEFERRED_BUDGET for
  * one outermost handler, those deferred while they run included, and at most MTA_DEFERRED_MAX
- * waiting at once. The rest is dropped, with one warning for all of them.
+ * waiting at once. The rest is dropped, with one warning for all of them naming the plugin whose
+ * handler started it; when the list is full, the newest calls are the ones dropped (those kept
+ * run in the order they were raised).
  *
  * @return true if kept (or dropped: list full, no memory, name too long): do not dispatch now.
  *         false if the task is not in a handler: dispatch now.
  */
 bool mta_defer_dispatch(mta_deferred_fn_t fn, const char* event, int arg);
-
-/**
- * @brief Around a loop that sends one event to many plugins: the calls their handlers defer
- * (mta_defer_dispatch) are made once, after the loop (mta_dispatch_end), within one budget for
- * the whole dispatch, instead of after each plugin's handler with a budget each. Calls must pair,
- * on the same task. mta_driver_instance_dispatch_all() does this itself.
- */
-void mta_dispatch_begin(void);
-void mta_dispatch_end(void);
 
 /**
  * @brief Call a plugin function by name in a fresh scope seeded with the plugin globals.

@@ -47,6 +47,22 @@ typedef struct {
     size_t size, room;
 } dump_t;
 
+/**
+ * Room for `more` bytes and a NUL after the text. The test's own allocations go through the
+ * counting allocator too, so the one made to fail (memory_and_reads) can be this one: the text
+ * is then kept as it is, without what was to be added. Such a text is one the test throws away
+ * (an error reported while allocations fail), or one that differs from what it is compared with.
+ */
+static bool room_for(dump_t* d, size_t more) {
+    if (d->size + more + 1 <= d->room) return true;
+    size_t room = (d->room + more + 1) * 2;
+    char* text = realloc(d->text, room);
+    if (text == NULL) return false;
+    d->text = text;
+    d->room = room;
+    return true;
+}
+
 static void put(dump_t* d, const char* fmt, ...) {
     va_list ap;
     char line[512];
@@ -55,10 +71,7 @@ static void put(dump_t* d, const char* fmt, ...) {
     va_end(ap);
     if (n < 0) return;
     if ((size_t)n >= sizeof(line)) n = sizeof(line) - 1;
-    if (d->size + n + 1 > d->room) {
-        d->room = (d->room + n + 1) * 2;
-        d->text = realloc(d->text, d->room);
-    }
+    if (!room_for(d, n)) return;
     memcpy(d->text + d->size, line, n + 1);
     d->size += n;
 }
@@ -71,10 +84,7 @@ static void put_text(dump_t* d, const char* label, const char* text) {
     }
     // Any length: not through put()'s line.
     size_t n = strlen(text);
-    if (d->size + n + 2 > d->room) {
-        d->room = (d->room + n + 2) * 2;
-        d->text = realloc(d->text, d->room);
-    }
+    if (!room_for(d, n + 1)) return;
     memcpy(d->text + d->size, text, n);
     d->size += n;
     d->text[d->size++] = '\n';

@@ -22,7 +22,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 
 extern long st_live, st_calls, st_fail_in;
 
@@ -303,97 +302,8 @@ static bool same_text(const char* a, const char* b) {
 }
 
 typedef struct {
-    long texts, both, neither, whole_only, parts_not_loaded, over_part_max;
+    long texts, both, neither, whole_only, parts_not_loaded;
 } tally_t;
-
-// ---- the parts of a text, as the part-by-part loader reads them -----------------------------------
-
-static size_t skip_blank(const char* t, size_t i, size_t n) {
-    while (i < n && (unsigned char)t[i] <= 32) i++;
-    return i;
-}
-
-static size_t skip_string_at(const char* t, size_t i, size_t n) {
-    for (i++; i < n && t[i] != '"'; i++) {
-        if (t[i] == '\\') i++;
-    }
-    return i + 1;
-}
-
-static size_t skip_value_at(const char* t, size_t i, size_t n) {
-    if (t[i] == '"') return skip_string_at(t, i, n);
-    if (t[i] == '{' || t[i] == '[') {
-        int open = 0;
-        while (i < n) {
-            char c = t[i];
-            if (c == '"') {
-                i = skip_string_at(t, i, n);
-                continue;
-            }
-            i++;
-            if (c == '{' || c == '[') open++;
-            else if ((c == '}' || c == ']') && --open == 0) return i;
-        }
-        return n;
-    }
-    while (i < n && (unsigned char)t[i] > 32 && t[i] != ',' && t[i] != '}' && t[i] != ']') i++;
-    return i;
-}
-
-/**
- * The largest part of a text cJSON parses as an object: a top-level member, or a member of the
- * first "functions" and the first "events" object (names decoded by cJSON, case ignored), from
- * its key's opening quote to the end of its value. As the loader and the firmware's
- * plugin_largest_part() count it.
- */
-static size_t largest_part(const char* t, size_t n) {
-    size_t i = (n >= 5 && !memcmp(t, "\xEF\xBB\xBF", 3)) ? 3 : 0;
-    i = skip_blank(t, i, n);
-    if (i >= n || t[i] != '{') return 0;
-    bool seen[2] = { false, false };
-    size_t largest = 0;
-    int depth = 1; // 1: members of the top-level object; 2: of a "functions" or "events" object
-    size_t inner_end = 0;
-    i++;
-
-    for (;;) {
-        i = skip_blank(t, i, n);
-        if (i >= n) return largest;
-        if (t[i] == ',') i = skip_blank(t, i + 1, n);
-        if (t[i] == '}') {
-            if (depth == 1) return largest;
-            depth = 1;
-            i = inner_end;
-            continue;
-        }
-        size_t key = i;
-        i = skip_string_at(t, i, n);
-        size_t key_end = i;
-        i = skip_blank(t, skip_blank(t, i, n) + 1, n); // past ':'
-        size_t value = i;
-        i = skip_value_at(t, i, n);
-
-        if (depth == 1) {
-            cJSON* name = cJSON_ParseWithLength(t + key, key_end - key);
-            int section = -1;
-            if (name != NULL && cJSON_IsString(name)) {
-                if (!strcasecmp(name->valuestring, "functions")) section = 0;
-                if (!strcasecmp(name->valuestring, "events")) section = 1;
-            }
-            cJSON_Delete(name);
-            if (section >= 0 && !seen[section]) {
-                seen[section] = true;
-                if (t[value] == '{') {
-                    depth = 2;
-                    inner_end = i;
-                    i = value + 1;
-                    continue;
-                }
-            }
-        }
-        if (i - key > largest) largest = i - key;
-    }
-}
 
 /**
  * Loads `text` both ways and checks the part-by-part loader against the other. `needs_whole`:
@@ -419,17 +329,9 @@ static void compare(const char* what, const char* text, size_t size, tally_t* ta
             size_t from = i > 200 ? i - 200 : 0;
             printf("    whole: ...%.400s\n    parts: ...%.400s\n", whole + from, parts + from);
         }
-        CHECK(whole == NULL || largest_part(text, size) <= MTA_STREAM_PART_MAX,
-              "%s: loaded part by part with a part over MTA_STREAM_PART_MAX", what);
     } else if (result == MTA_LOAD_NOT_LOADED) {
-        // The one place the loaders may differ: a part larger than the part-by-part loader reads
-        // at once (MTA_STREAM_PART_MAX), which the other loads with the memory it takes.
-        if (whole != NULL && largest_part(text, size) > MTA_STREAM_PART_MAX) {
-            tally->over_part_max++;
-        } else {
-            tally->parts_not_loaded++;
-            CHECK(whole == NULL, "%s: over a limit part by part, loaded whole", what);
-        }
+        tally->parts_not_loaded++;
+        CHECK(whole == NULL, "%s: over a limit part by part, loaded whole", what);
     } else if (whole == NULL) {
         tally->neither++;
     } else {
@@ -724,76 +626,6 @@ static void depth(const char* name, const char* text, size_t size) {
     CHECK(under == MTA_LOAD_NOT_STREAMED, "%s: taken with a limit under its depth %d (%d)", name, deepest, under);
 }
 
-// ---- the largest part --------------------------------------------------------------------------
-
-/**
- * A plugin whose `member` (a top-level member, or one in "functions") is exactly `part` bytes
- * from its key's opening quote to the end of its value: `member` has "%s" where the filler goes.
- */
-static char* with_part(const char* head, const char* member, const char* tail, size_t part) {
-    size_t fixed = strlen(member) - 2;
-    if (part < fixed) abort();
-    size_t fill = part - fixed;
-    char* filler = malloc(fill + 1);
-    if (filler == NULL) abort();
-    memset(filler, 'x', fill);
-    filler[fill] = '\0';
-    size_t size = strlen(head) + part + strlen(tail) + 1;
-    char* text = malloc(size);
-    if (text == NULL) abort();
-    int n = snprintf(text, size, "%s", head);
-    n += snprintf(text + n, size - n, member, filler);
-    snprintf(text + n, size - n, "%s", tail);
-    free(filler);
-    return text;
-}
-
-static void part_limit(void) {
-    static const struct {
-        const char *what, *head, *member, *tail;
-    } CASES[] = {
-        { "function", "{\"name\":\"big\",\"functions\":{\"g\":[],", "\"f\":[{\"log\":\"%s\"}]",
-          "},\"events\":{\"tick\":[{\"f\":[]}]}}" },
-        { "event", "{\"name\":\"big\",\"events\":{", "\"tick\":[{\"log\":\"%s\"}]", "}}" },
-        { "top-level member", "{\"name\":\"big\",", "\"description\":\"%s\"", ",\"events\":{}}" },
-        { "unused member", "{\"name\":\"big\",", "\"notes\":\"%s\"", "}" },
-    };
-
-    for (size_t i = 0; i < sizeof(CASES) / sizeof(CASES[0]); i++) {
-        for (size_t part = MTA_STREAM_PART_MAX; part <= MTA_STREAM_PART_MAX + 1; part++) {
-            long live = st_live;
-            char* text = with_part(CASES[i].head, CASES[i].member, CASES[i].tail, part);
-            size_t size = strlen(text);
-            char *whole_raised, *parts_raised, *parts;
-            char* whole = load_whole(text, size, &whole_raised);
-            mta_load_result_t result = load_parts(text, size, 0, &parts, &parts_raised, NULL);
-            CHECK(whole != NULL, "%s of %u bytes: loaded whole", CASES[i].what, (unsigned)part);
-
-            if (part <= MTA_STREAM_PART_MAX) {
-                CHECK(result == MTA_LOAD_OK && same_text(whole, parts),
-                      "%s of %u bytes: loaded part by part, the same (%d)", CASES[i].what,
-                      (unsigned)part, result);
-            } else {
-                // The one place the loaders differ: the whole-text loader takes it, with more
-                // memory, and the caller must not fall back to it (not MTA_LOAD_NOT_STREAMED).
-                CHECK(result == MTA_LOAD_NOT_LOADED && parts == NULL,
-                      "%s of %u bytes: refused part by part (%d)", CASES[i].what, (unsigned)part,
-                      result);
-            }
-
-            free(whole);
-            free(parts);
-            free(whole_raised);
-            free(parts_raised);
-            free(text);
-            CHECK(st_live == live, "%s of %u bytes: %ld blocks left allocated", CASES[i].what,
-                  (unsigned)part, st_live - live);
-        }
-    }
-    printf("part limit: parts of %u and %u bytes tried\n", (unsigned)MTA_STREAM_PART_MAX,
-           (unsigned)MTA_STREAM_PART_MAX + 1);
-}
-
 int main(int argc, char** argv) {
     long rounds = 20000;
     int first = 1;
@@ -813,7 +645,6 @@ int main(int argc, char** argv) {
     // Nesting inside a text that is not a plugin's: the limit counts as the firmware counts.
     static const char nested[] = "{\"a\":[[{\"b\":[{\"c\":[1]}]}]],\"functions\":{\"f\":[{\"if\":{\"eq\":[1,[2]]}}]}}";
     depth("nested", nested, sizeof(nested) - 1);
-    part_limit();
 
     for (int i = first; i < argc; i++) {
         size_t size = 0;
@@ -843,11 +674,9 @@ int main(int argc, char** argv) {
         _seed = 0x9E3779B9u ^ (uint32_t)size;
         damage(name, text, size, rounds, &damaged);
         printf("  %-28s %6u bytes: same plugin %s; cut at every length: %ld refused both ways, %ld loaded both ways; "
-               "damaged %ld times: %ld loaded both ways and the same, %ld refused both ways, %ld left to the whole-tree loader, "
-               "%ld with a part over the limit\n",
+               "damaged %ld times: %ld loaded both ways and the same, %ld refused both ways, %ld left to the whole-tree loader\n",
             name, (unsigned)size, same.both == 1 ? "yes" : "NO", cuts.neither + cuts.parts_not_loaded, cuts.both,
-            damaged.texts, damaged.both, damaged.neither + damaged.parts_not_loaded, damaged.whole_only + cuts.whole_only,
-            damaged.over_part_max + cuts.over_part_max);
+            damaged.texts, damaged.both, damaged.neither + damaged.parts_not_loaded, damaged.whole_only + cuts.whole_only);
         free(whole);
         free(text);
     }

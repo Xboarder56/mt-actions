@@ -63,18 +63,6 @@ extern "C" {
 #define MTA_EXEC_DEPTH_MAX 10
 #endif
 
-/**
- * Largest part mta_load_plugin_stream() reads and parses at once: a member of the top-level
- * object, or one function or event, as a key and its value (the same extent the firmware's
- * plugin_largest_part() measures). A larger one is refused (MTA_LOAD_NOT_LOADED): read whole,
- * with its cJSON tree, it would take about three times its size, where the loader is meant to
- * hold little more than the plugin. The largest known part is 9,240 bytes (hw-api-smoke-test's
- * "tick" event, indented); smart-lock 0.2.0's is 6,716.
- */
-#ifndef MTA_STREAM_PART_MAX
-#define MTA_STREAM_PART_MAX 12288
-#endif
-
 /** Maximum hops when following "$a" -> "$b" -> ... variable references. */
 #define MTA_VAR_REF_MAX_HOPS 16
 

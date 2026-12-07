@@ -41,7 +41,6 @@ typedef struct {
     size_t window_size;
     bool read_failed;
     bool too_deep;
-    bool too_large; // a part was larger than MTA_STREAM_PART_MAX
     uint8_t window[MTA_STREAM_WINDOW];
 } stream_t;
 
@@ -237,17 +236,9 @@ static cJSON* parse_exactly(const char* text, size_t size) {
     return item;
 }
 
-/**
- * `size` bytes of the text from `at` on, in a block for the caller to free. NULL if not, or if
- * that is more than one part may be (MTA_STREAM_PART_MAX).
- */
+/** `size` bytes of the text from `at` on, in a block for the caller to free. NULL if not. */
 static char* read_text(stream_t* stream, size_t at, size_t size) {
     if (stream->read_failed) return NULL;
-
-    if (size > MTA_STREAM_PART_MAX) {
-        stream->too_large = true;
-        return NULL;
-    }
 
     char* text = malloc(size != 0 ? size : 1);
     if (text == NULL) return NULL;
@@ -450,13 +441,7 @@ done:
     if (plugin != NULL) mta_load_discard(plugin);
 
     if (result != MTA_LOAD_OK) {
-        if (stream->read_failed) {
-            result = MTA_LOAD_READ_FAILED;
-        } else if (stream->too_large) {
-            // Not for the whole-text loader either, which would need more memory still.
-            result = MTA_LOAD_NOT_LOADED;
-            MTA_LOGW(TAG, "Plugin has a part larger than %u bytes", (unsigned)MTA_STREAM_PART_MAX);
-        }
+        if (stream->read_failed) result = MTA_LOAD_READ_FAILED;
 
         if (stream->too_deep) {
             MTA_LOGW(TAG, "Plugin nested deeper than %u levels", (unsigned)source->max_depth);

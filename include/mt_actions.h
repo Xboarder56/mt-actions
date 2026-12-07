@@ -293,12 +293,7 @@ typedef struct mta_source {
 
 typedef enum mta_load_result {
     MTA_LOAD_OK = 0,
-    /**
-     * No memory, or over a loader limit: where mta_load_plugin() gives no plugin either, or a
-     * part (a top-level member, or one function or event) larger than this loader reads at once
-     * (MTA_STREAM_PART_MAX in mt_actions_internal.h, 12 KB), which mta_load_plugin() would load
-     * with more memory still.
-     */
+    /** No memory, or over a loader limit: where mta_load_plugin() gives no plugin either. */
     MTA_LOAD_NOT_LOADED,
     /** The source gave fewer bytes than asked. */
     MTA_LOAD_READ_FAILED,
@@ -317,8 +312,7 @@ typedef enum mta_load_result {
  * tree to mta_load_plugin(), but never holds the whole text or its whole tree: it reads one
  * member of the top-level object at a time, and the "functions" and "events" objects one
  * function or event at a time, parses that part with cJSON, loads it and frees it. The most it
- * holds besides the plugin is the largest such part, as text and then as a tree; a part larger
- * than MTA_STREAM_PART_MAX (12 KB) is not read, and the plugin is not loaded (MTA_LOAD_NOT_LOADED).
+ * holds besides the plugin is the largest such part, as text and then as a tree.
  *
  * It accepts nothing mta_load_plugin() would not: every part is parsed by cJSON, and what lies
  * between the parts is checked as cJSON checks it. A text it does not take (see

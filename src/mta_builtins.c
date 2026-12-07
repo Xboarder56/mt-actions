@@ -6,6 +6,7 @@
  * if / unless / while blocks.
  */
 #include "mt_actions_internal.h"
+#include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -426,7 +427,7 @@ int mta_builtin_toString(
 
     switch (value->type) {
     case MTA_ARG_INT:
-        snprintf(buf, sizeof(buf), "%d", value->val.i);
+        snprintf(buf, sizeof(buf), "%" PRId32, value->val.i);
         return mta_return_string(plugin, scope, buf);
 
     case MTA_ARG_FLOAT:

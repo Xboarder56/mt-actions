@@ -89,6 +89,46 @@ jobs:
           name: diff-traces
           path: /tmp/diff-*/
 
+  idf61:
+    # The library built for ESP-IDF 6.1 (PlatformIO espressif32 8.0.0, GCC 15.2), where int32_t is
+    # long and format warnings are errors. cJSON comes from the component registry, as IDF 6 no
+    # longer ships it. The IDF 4.4 line is the firmware job below.
+    name: Build for ESP-IDF 6.1
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.platformio
+            ~/.cache/pip
+          key: ${{ runner.os }}-pio-idf61-${{ hashFiles('test/idf61/platformio.ini') }}
+
+      - name: Build the IDF 6.1 link test
+        working-directory: test/idf61
+        run: |
+          pip install platformio
+          pio run -e esp32
+
+      - name: Every listed function is in the image
+        working-directory: test/idf61
+        run: |
+          nm=$(find ~/.platformio/packages -path '*toolchain-xtensa-esp*' -name 'xtensa-esp*-elf-nm' | head -1)
+          syms=$("$nm" .pio/build/esp32/firmware.elf)
+          missing=0
+          for fn in $(grep -o '(const void\*)mta_[a-z_]*' src/main.c | sed 's/(const void\*)//'); do
+            grep -q " T ${fn}$" <<< "$syms" || { echo "::error::missing $fn"; missing=1; }
+          done
+          test "$missing" -eq 0
+          echo "$(grep -c ' T mta_' <<< "$syms") mt-actions functions in the image"
+
   firmware:
     name: Build EOM3K firmware
     runs-on: ubuntu-latest

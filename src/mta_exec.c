@@ -3,6 +3,7 @@
  */
 #include "mt_actions_internal.h"
 #include <stdarg.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -678,7 +679,7 @@ static void format_args(
         }
 
         switch (arg->type) {
-        case MTA_ARG_INT: ret = snprintf(buf + len, size - len, "%d", arg->val.i); break;
+        case MTA_ARG_INT: ret = snprintf(buf + len, size - len, "%" PRId32, arg->val.i); break;
         case MTA_ARG_FLOAT: ret = snprintf(buf + len, size - len, "%g", (double)arg->val.f); break;
         case MTA_ARG_STRING_REF: {
             const char* str = mta_string_get(&plugin->strings, arg->val.str);
@@ -709,7 +710,7 @@ static void format_args(
                 if (value == NULL) {
                     ret = snprintf(buf + len, size - len, "=<undef>");
                 } else if (value->type == MTA_ARG_INT) {
-                    ret = snprintf(buf + len, size - len, "=%d", value->val.i);
+                    ret = snprintf(buf + len, size - len, "=%" PRId32, value->val.i);
                 } else if (value->type == MTA_ARG_FLOAT) {
                     ret = snprintf(buf + len, size - len, "=%g", (double)value->val.f);
                 } else if (value->type == MTA_ARG_STRING_REF) {

@@ -2,3 +2,9 @@
 test/build/
 __pycache__/
 *.o
+
+# IDF 6.1 link test: build output and the components the registry supplies
+test/idf61/.pio/
+test/idf61/sdkconfig*
+test/idf61/managed_components/
+test/idf61/dependencies.lock

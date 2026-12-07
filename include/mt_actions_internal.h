@@ -39,6 +39,12 @@ extern "C" {
 #define MTA_PENDING_EVENTS_MAX 4
 #define MTA_PENDING_EVENT_ARGS_MAX 4
 #define MTA_PENDING_EVENT_NAME_MAX 32
+/**
+ * Most queued events one dispatch runs after its handler, the events they queue in turn
+ * included. A handler that raises its own event again would otherwise never stop; the entries
+ * still queued then are dropped, with an error.
+ */
+#define MTA_PENDING_EVENTS_BUDGET (4 * MTA_PENDING_EVENTS_MAX)
 
 /**
  * Deepest nesting of actions on one task, per plugin: each running action is one level, and an

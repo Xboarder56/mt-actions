@@ -27,6 +27,12 @@ differences from Maus-Tec's runtime.
   Past the limit nothing more of the plugin runs until its outermost action returns; then one
   `cycle-detected` error is raised and the handler fails. The deepest known plugin, smart-lock
   0.2.0, nests 7 levels. The firmware may set its own limit with `-DMTA_EXEC_DEPTH_MAX=n`.
+- Events queued from inside a handler each drained the queue again when they ran, so a handler
+  that raised its own event nested one level deeper per event until the stack overflowed. On the
+  EOM3000 a `mode_set` handler calling `request_motor_control` does that: the call sets the output
+  mode, which sends `mode_set` again. Queued events now run one after another from the dispatch
+  that ran the first handler, at most `MTA_PENDING_EVENTS_BUDGET` (16) of them; the entries still
+  queued after that are dropped with one `cycle-detected` error.
 
 ## [v1.3.3-xb.1] - 2026-12-04
 

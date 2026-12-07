@@ -1105,6 +1105,7 @@ static int invoke_event(
     mta_scope_t* scope,
     struct mta_driver_instance* instance,
     mta_result_t* result,
+    bool queued,
     const char* queued_strings,
     uint8_t queued_string_mask
 );
@@ -1141,11 +1142,90 @@ static int invoke(
     struct mta_driver_instance* instance,
     mta_result_t* result
 ) {
-    return invoke_event(plugin, event, args, arg_count, scope, instance, result, NULL, 0);
+    return invoke_event(plugin, event, args, arg_count, scope, instance, result, false, NULL, 0);
 }
 
-// queued_strings / queued_string_mask: for an entry taken from the pending queue, its copied
-// strings (pending_restore_strings); NULL and 0 otherwise.
+#if MTA_HAS_RTOS
+/**
+ * Runs the events queued from inside handlers of the plugin, once the handler that ran first has
+ * finished (its call of invoke_event() is the only one that drains). Entries are taken under the
+ * plugin lock: another task that has just run a handler of this plugin may be draining the same
+ * queue, and the lock holder may be adding to it. Whoever takes an entry drops its instance pin
+ * afterwards. The unlocked count is only a hint: entries are added by the lock holder, which
+ * drains after giving the lock, so none is left behind.
+ *
+ * The entries run one after another here, never inside each other, so a handler that raises
+ * its own event again takes no more stack. It would still run for ever (on the device, a
+ * mode_set handler that calls request_motor_control raises mode_set again): after
+ * MTA_PENDING_EVENTS_BUDGET entries, the ones then queued are dropped and an error is raised.
+ */
+static void drain_pending(mta_plugin_t* plugin) {
+    int budget = MTA_PENDING_EVENTS_BUDGET;
+    int to_drop = -1; // once the budget is spent: the entries queued then, which are dropped
+    int dropped = 0;
+    char first_dropped[MTA_PENDING_EVENT_NAME_MAX];
+
+    while (plugin->pending_count != 0) {
+        xSemaphoreTake(plugin->lock, portMAX_DELAY);
+
+        if (budget == 0 && to_drop < 0) to_drop = plugin->pending_count;
+
+        if (plugin->pending_count == 0 || to_drop == 0) {
+            xSemaphoreGive(plugin->lock);
+            break;
+        }
+
+        mta_pending_event_t pending = plugin->pending[0];
+        plugin->pending_count--;
+        memmove(
+            &plugin->pending[0],
+            &plugin->pending[1],
+            plugin->pending_count * sizeof(mta_pending_event_t)
+        );
+        xSemaphoreGive(plugin->lock);
+
+        if (to_drop > 0) {
+            if (dropped++ == 0) memcpy(first_dropped, pending.name, sizeof(first_dropped));
+            to_drop--;
+        } else {
+            budget--;
+            invoke_event(
+                plugin,
+                pending.name,
+                pending.args,
+                pending.arg_count,
+                pending.scope,
+                NULL,
+                NULL,
+                true,
+                pending.strings,
+                pending.string_mask
+            );
+        }
+
+        free(pending.strings);
+        if (pending.instance != NULL) mta_driver_instance_unpin(pending.instance);
+    }
+
+    if (dropped != 0) {
+        // Under the lock, as every other error of the plugin is raised.
+        xSemaphoreTake(plugin->lock, portMAX_DELAY);
+        mta_raise(
+            plugin,
+            MTA_RT_ERR_CYCLE_DETECTED,
+            "events raised from handlers ran %d times in a row; dropped %d (first '%s')",
+            MTA_PENDING_EVENTS_BUDGET,
+            dropped,
+            first_dropped
+        );
+        xSemaphoreGive(plugin->lock);
+    }
+}
+#endif
+
+// queued: an entry taken from the pending queue (drain_pending), which does not drain the queue
+// itself. queued_strings / queued_string_mask: its copied strings (pending_restore_strings); NULL
+// and 0 otherwise.
 static int invoke_event(
     mta_plugin_t* plugin,
     const char* event,
@@ -1154,6 +1234,7 @@ static int invoke_event(
     mta_scope_t* scope,
     struct mta_driver_instance* instance,
     mta_result_t* result,
+    bool queued,
     const char* queued_strings,
     uint8_t queued_string_mask
 ) {
@@ -1244,6 +1325,7 @@ static int invoke_event(
         pending_restore_strings(plugin, args, arg_count, queued_strings, queued_string_mask);
     }
 #else
+    (void)queued;
     (void)queued_strings;
     (void)queued_string_mask;
 #endif
@@ -1287,42 +1369,7 @@ static int invoke_event(
 #if MTA_HAS_RTOS
     if (plugin->lock != NULL) {
         xSemaphoreGive(plugin->lock);
-
-        // Run the queued events. Entries are taken under the plugin lock: another task that has
-        // just run a handler of this plugin may be draining the same queue, and the lock holder
-        // may be adding to it. Whoever runs an entry drops its instance pin afterwards. The
-        // unlocked count is only a hint: entries are added by the lock holder, which drains
-        // after giving the lock, so none is left behind.
-        while (plugin->pending_count != 0) {
-            xSemaphoreTake(plugin->lock, portMAX_DELAY);
-            if (plugin->pending_count == 0) {
-                xSemaphoreGive(plugin->lock);
-                break;
-            }
-
-            mta_pending_event_t pending = plugin->pending[0];
-            plugin->pending_count--;
-            memmove(
-                &plugin->pending[0],
-                &plugin->pending[1],
-                plugin->pending_count * sizeof(mta_pending_event_t)
-            );
-            xSemaphoreGive(plugin->lock);
-
-            invoke_event(
-                plugin,
-                pending.name,
-                pending.args,
-                pending.arg_count,
-                pending.scope,
-                NULL,
-                NULL,
-                pending.strings,
-                pending.string_mask
-            );
-            free(pending.strings);
-            if (pending.instance != NULL) mta_driver_instance_unpin(pending.instance);
-        }
+        if (!queued) drain_pending(plugin);
     }
 #endif
 

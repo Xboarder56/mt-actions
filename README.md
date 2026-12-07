@@ -60,6 +60,7 @@ See [CHANGELOG.md](CHANGELOG.md) for each change.
 | String arguments of an event queued from inside a handler | Can name nothing, or a later string, by the time the event runs | Copied with the entry; the handler sees the string that was passed |
 | BLE driver instances used from several tasks | Unguarded list; a disconnect can free an instance another task is using | List locked, instances pinned while in use; destroy waits for the last user, and a freed plugin releases its queued entries' pins |
 | A plugin function that calls itself (directly or through others) | Nests until the stack overflows (on the device, a panic) | Actions nest at most `MTA_EXEC_DEPTH_MAX` (10) levels; past it the handler stops with one `cycle-detected` error |
+| A handler that raises its own event again (on the EOM3000: `mode_set` calling `request_motor_control`) | Each queued event drains the queue again inside itself, one level deeper per event, until the stack overflows | Queued events run one after another, at most 16 per dispatch; the rest are dropped with one `cycle-detected` error |
 | BLE match names, display name, event names | Read through the string pool, which can move while a handler runs | Cached at load |
 | Memory per loaded plugin | Re-entrant event queue inline (about 320 B); settings schema as a cJSON copy (about 350 to 450 B per field); one heap block per part | Queue made on first use; schema in one compact block (28 B per field plus its texts); optional load arena (`-DMTA_LOAD_ARENA=1`) with 500-byte chunks. Smart-lock 0.2.0: 27.0 KB to 21.2 KB loaded with the arena (23.8 KB without) |
 
@@ -74,7 +75,7 @@ structures.
 | Firmware `v2.1.0-rc.1` builds with this library | Yes |
 | Behavior vs official runtime, all 10 eom-plugins (20 scenarios) | Identical traces |
 | Behavior vs official runtime, edge-case suites (~230k trace lines) | Identical* |
-| Firmware-only paths (event lock / re-entrant queue, driver instances and their lifetime, permissions, settings schema, load arena, load limits, nesting limit) | 138/138 host tests; 140/140 with `MTA_LOAD_ARENA=1` (`make -C test fwtest-arena`) |
+| Firmware-only paths (event lock / re-entrant queue, driver instances and their lifetime, permissions, settings schema, load arena, load limits, nesting limit) | 140/140 host tests; 142/142 with `MTA_LOAD_ARENA=1` (`make -C test fwtest-arena`) |
 | Machine code vs official image (98 functions) | 45 identical, ~82% mean similarity |
 | Generated `plugin-api.json` vs published `api/edge-o-matic/eom3k/2.1.0-rc.1.json` | Byte-identical |
 | Generated core descriptor (`gen_plugin_api.py --core`) vs published `api/core/1.3.3.json` | Byte-identical |

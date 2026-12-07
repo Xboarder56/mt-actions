@@ -1086,6 +1086,83 @@ static void test_depth_limit_exact(void) {
     free(json);
 }
 
+// ---- a handler that raises its own event again -------------------------------------------
+
+static int _reraises;
+static uintptr_t _reraise_second, _reraise_lowest;
+
+/**
+ * As request_motor_control on the device: it sets the output mode, which sends EVT_MODE_SET, which
+ * the firmware dispatches (same task, at once) to every plugin's "mode_set" handler, this one's
+ * included. Stops after 300 calls, so that without a limit it fails a check, not the stack.
+ */
+static int h_reraise(mta_plugin_t* p, mta_scope_t* s, mta_arg_t* a, uint8_t n) {
+    char here;
+    uintptr_t at = (uintptr_t)&here;
+    if (++_reraises == 2) _reraise_second = at;
+    if (_reraise_lowest == 0 || at < _reraise_lowest) _reraise_lowest = at;
+    if (_reraises < 300) fire(p, s, "mode_set", _reraises, NULL);
+    return mta_return_void(p, s);
+}
+
+static void test_event_ping_pong(void) {
+    mta_plugin_t* p = load("{\"name\":\"pp\",\"events\":{\"mode_set\":[{\"reraise\":[]}],"
+                           "\"ok\":[{\"probe\":[]}]}}");
+    mta_scope_t* s = scope_for(p);
+    mta_result_t r;
+
+    for (int round = 0; round < 2; round++) {
+        _reraises = 0;
+        _reraise_second = _reraise_lowest = 0;
+        reset_log();
+        fire(p, s, "mode_set", 0, &r);
+        // The first run, then MTA_PENDING_EVENTS_BUDGET queued ones, one after another.
+        CHECK(_reraises == 1 + MTA_PENDING_EVENTS_BUDGET, "handler ran %d times, %d expected",
+              _reraises, 1 + MTA_PENDING_EVENTS_BUDGET);
+        CHECK(_reraise_second - _reraise_lowest < 1024,
+              "queued handlers ran inside each other: %lu bytes of stack between the 2nd and the deepest",
+              (unsigned long)(_reraise_second - _reraise_lowest));
+        CHECK(count_of(_log, "ERROR") == 1 && strstr(_log, "dropped 1 (first 'mode_set')"),
+              "one error for the dropped entry:\n%.300s", _log + (strlen(_log) > 300 ? strlen(_log) - 300 : 0));
+        CHECK(p->pending_count == 0, "queue empty (%u)", p->pending_count);
+        _probes = 0;
+        CHECK(fire(p, s, "ok", 0, &r) == 0 && _probes == 1, "the next event runs");
+    }
+
+    mta_scope_destroy(s);
+    mta_plugin_free(p);
+    free(p);
+}
+
+// Two handlers raising each other's events: the same, through the queue.
+static void test_event_ping_pong_pair(void) {
+    mta_plugin_t* p = load("{\"name\":\"pp2\",\"events\":{\"a\":[{\"probe\":[]},{\"raise_b\":[]}],"
+                           "\"b\":[{\"raise_a\":[]}]}}");
+    mta_scope_t* s = scope_for(p);
+    _probes = 0;
+    reset_log();
+    fire(p, s, "a", 0, NULL);
+    // a, then 16 queued: b, a, b, ..., a (8 of them a); the 17th, b, dropped.
+    CHECK(_probes == 1 + MTA_PENDING_EVENTS_BUDGET / 2, "a ran %d times", _probes);
+    CHECK(count_of(_log, "ERROR") == 1 && strstr(_log, "(first 'b')"), "one error");
+    CHECK(p->pending_count == 0, "queue empty");
+    mta_scope_destroy(s);
+    mta_plugin_free(p);
+    free(p);
+}
+
+static int _pair_raises;
+
+static int h_raise_a(mta_plugin_t* p, mta_scope_t* s, mta_arg_t* a, uint8_t n) {
+    if (++_pair_raises < 300) fire(p, s, "a", 0, NULL);
+    return mta_return_void(p, s);
+}
+
+static int h_raise_b(mta_plugin_t* p, mta_scope_t* s, mta_arg_t* a, uint8_t n) {
+    if (++_pair_raises < 300) fire(p, s, "b", 0, NULL);
+    return mta_return_void(p, s);
+}
+
 /**
  * Runs `test` in a child process, so that a stack overflow (the runtime without its limits) is
  * one failed check, not the end of the run.
@@ -1136,6 +1213,9 @@ int main(int argc, char** argv) {
     mta_register_system_function("ble_write", h_ble_write, "ble:write");
     mta_register_system_function("log", h_log, NULL);
     mta_register_system_function("probe", h_probe, NULL);
+    mta_register_system_function("reraise", h_reraise, NULL);
+    mta_register_system_function("raise_a", h_raise_a, NULL);
+    mta_register_system_function("raise_b", h_raise_b, NULL);
     mta_register_event("arousal_change", "arousal:read");
     mta_register_event("connect", NULL);
     mta_set_action_observer(observer, NULL);
@@ -1155,6 +1235,8 @@ int main(int argc, char** argv) {
     in_child("nesting limit: self recursion", test_self_recursion);
     in_child("nesting limit: mutual recursion", test_mutual_recursion);
     in_child("nesting limit: recursion in tests", test_recursion_in_tests);
+    in_child("queued events: a handler raising its own event", test_event_ping_pong);
+    in_child("queued events: two handlers raising each other's", test_event_ping_pong_pair);
 
     printf("%d/%d checks passed\n", _checks - _fails, _checks);
     return _fails ? 1 : 0;

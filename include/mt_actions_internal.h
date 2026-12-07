@@ -55,13 +55,17 @@ extern "C" {
  *
  * Every level is one frame of mta_execute_action(): 208 bytes on the ESP32 (-fstack-usage, the
  * condition and function-call code inlined into it). The smallest stack that runs plugin
- * actions is the firmware's 4 KB plugin task (ble_driver plugins); about 450 bytes of it are in
- * use when a handler starts. 10 levels take 2080 bytes, leaving some 1.5 KB for the deepest host
- * function. The deepest known plugin (smart-lock 0.2.0) nests 7 levels.
+ * actions is the firmware's plugin task (ble_driver plugins), 6 KB since firmware 2.1.1 (4 KB
+ * before); about 500 bytes of it are in use when a handler starts. 10 levels take 2080 bytes,
+ * leaving some 3.5 KB for the deepest host function, or for the error raised at the limit
+ * (mta_raise and the log's vfprintf: about 1.8 KB). The deepest known plugin (smart-lock 0.2.0)
+ * nests 7 levels.
  */
 #ifndef MTA_EXEC_DEPTH_MAX
 #define MTA_EXEC_DEPTH_MAX 10
 #endif
+_Static_assert(MTA_EXEC_DEPTH_MAX > 0 && MTA_EXEC_DEPTH_MAX < 255,
+               "MTA_EXEC_DEPTH_MAX must fit mta_plugin.exec_depth (uint8_t)");
 
 /** Maximum hops when following "$a" -> "$b" -> ... variable references. */
 #define MTA_VAR_REF_MAX_HOPS 16
@@ -342,6 +346,10 @@ struct mta_plugin {
     // outermost one returns, which raises the error for the function named by exec_aborted_at.
     bool exec_aborted;
     uint16_t exec_aborted_at;
+    // Re-entrant events dropped (queue full, or no memory) since the last drain: the first is
+    // logged at once, the others counted and logged as one line when the queue is next drained.
+    // Lock holder only, as the queue.
+    uint16_t pending_dropped;
 };
 
 struct mta_scope {

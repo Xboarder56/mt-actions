@@ -1207,6 +1207,15 @@ static void drain_pending(mta_plugin_t* plugin) {
         if (pending.instance != NULL) mta_driver_instance_unpin(pending.instance);
     }
 
+    if (plugin->pending_dropped != 0) {
+        // The hint read unlocked; the count is the lock holder's.
+        xSemaphoreTake(plugin->lock, portMAX_DELAY);
+        uint16_t more = plugin->pending_dropped > 1 ? plugin->pending_dropped - 1 : 0;
+        plugin->pending_dropped = 0;
+        xSemaphoreGive(plugin->lock);
+        if (more != 0) MTA_LOGW(TAG, "... and %u more re-entrant events dropped", (unsigned)more);
+    }
+
     if (dropped != 0) {
         // Under the lock, as every other error of the plugin is raised.
         xSemaphoreTake(plugin->lock, portMAX_DELAY);
@@ -1300,9 +1309,14 @@ static int invoke_event(
                     plugin->pending_count++;
                 } else {
                     // Rather no event than one with another string.
-                    MTA_LOGW(TAG, "no memory to queue re-entrant event '%s', dropping it", event);
+                    if (plugin->pending_dropped++ == 0) {
+                        MTA_LOGW(TAG, "no memory to queue re-entrant event '%s', dropping it", event);
+                    }
                     if (instance != NULL) mta_driver_instance_unpin(instance);
                 }
+            } else if (plugin->pending_dropped++ != 0) {
+                // Logged once per drain (drain_pending): a handler raising events in a loop
+                // would otherwise log one line for each, at 115200 baud.
             } else if (plugin->pending == NULL) {
                 MTA_LOGW(TAG, "no memory for the event queue, dropping event '%s'", event);
             } else {

@@ -33,6 +33,10 @@ differences from Maus-Tec's runtime.
   mode, which sends `mode_set` again. Queued events now run one after another from the dispatch
   that ran the first handler, at most `MTA_PENDING_EVENTS_BUDGET` (16) of them; the entries still
   queued after that are dropped with one `cycle-detected` error.
+- A full re-entrant event queue logged one warning for every event dropped (at 115200 baud, a
+  handler raising events in a loop spent most of its time logging). Now the first is logged, and
+  the rest as one count when the queue is next drained.
+- `MTA_EXEC_DEPTH_MAX` is checked at compile time to fit the 8-bit depth counter (1 to 254).
 
 ## [v1.3.3-xb.1] - 2026-12-04
 

@@ -67,6 +67,17 @@ extern "C" {
 _Static_assert(MTA_EXEC_DEPTH_MAX > 0 && MTA_EXEC_DEPTH_MAX < 255,
                "MTA_EXEC_DEPTH_MAX must fit mta_plugin.exec_depth (uint8_t)");
 
+/**
+ * mta_defer_dispatch(): the most calls a task keeps for after its outermost handler, and the
+ * most of them it then makes, those they defer in turn included. One plugin's handler that makes
+ * the firmware dispatch an event to every plugin (request_motor_control: mode_set) is one call;
+ * if their handlers do the same, each run adds one per plugin, and past the budget the rest is
+ * dropped with one warning. MTA_DEFERRED_NAME_MAX: longest event name kept, with its NUL.
+ */
+#define MTA_DEFERRED_MAX 8
+#define MTA_DEFERRED_BUDGET 16
+#define MTA_DEFERRED_NAME_MAX 32
+
 /** Maximum hops when following "$a" -> "$b" -> ... variable references. */
 #define MTA_VAR_REF_MAX_HOPS 16
 

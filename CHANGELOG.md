@@ -18,6 +18,18 @@ differences from Maus-Tec's runtime.
   failing; ASan/UBSan) and runs in CI. Used by the EOM3000 community firmware 2.1.1 for plugins
   installed over the network.
 
+- `mta_defer_dispatch()`, `mta_dispatch_begin()` / `mta_dispatch_end()`: for host code that sends
+  one event to many plugins. Called from inside a handler, such a dispatch (on the EOM3000:
+  `request_motor_control` sets the output mode, which sends `mode_set` to every plugin) ran the
+  other plugins' handlers inside it, each starting every other afresh: two plugins whose
+  `mode_set` handlers call `request_motor_control` ran 612 handlers, four about two million, the
+  stack growing with each (the per-plugin limits above count one plugin only). It is now kept,
+  on the task that raised it, and made once that task's outermost handler has returned: the
+  other plugins see the event after the handler that raised it, as the raising plugin already
+  did. Kept dispatches run one after another, at most `MTA_DEFERRED_BUDGET` (16) for one
+  outermost dispatch; the rest are dropped with one warning. `mta_driver_instance_dispatch_all()`
+  defers the same way. Task-local: about 12 bytes on every task, and a 360-byte list while one waits.
+
 ### Fixed
 - A plugin function that called itself, directly or through others, nested until the task's
   stack overflowed (on the device: a panic, with the motor possibly running). Actions now nest at

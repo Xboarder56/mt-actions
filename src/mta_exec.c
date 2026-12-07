@@ -26,6 +26,108 @@ static mta_event_entry_t* _events = NULL;
 static uint16_t _event_count = 0;
 static uint16_t _event_capacity = 0;
 
+// ---- Per task: is it in a handler, and the dispatches kept for after it ------------------------
+
+typedef struct {
+    mta_deferred_fn_t fn;
+    int arg;
+    char event[MTA_DEFERRED_NAME_MAX];
+} mta_deferred_t;
+
+typedef struct {
+    uint8_t count;
+    char first_dropped[MTA_DEFERRED_NAME_MAX];
+    mta_deferred_t entries[MTA_DEFERRED_MAX];
+} mta_deferred_list_t;
+
+// Task-local (FreeRTOS on the ESP32 keeps these on each task's stack: 12 bytes a task). Only the
+// task itself reads or writes its own, so no lock.
+static __thread uint16_t _task_depth;             // handlers of any plugin running on this task
+static __thread bool _task_draining;              // run_deferred() is running on this task
+static __thread uint16_t _task_dropped;           // deferred calls dropped since the last run
+static __thread mta_deferred_list_t* _task_deferred; // allocated by the first one kept
+
+bool mta_defer_dispatch(mta_deferred_fn_t fn, const char* event, int arg) {
+    // At depth 0 the call is either from outside any handler, or run_deferred() making a kept
+    // one (between handlers): either way it is made now.
+    if (_task_depth == 0 || fn == NULL || event == NULL) return false;
+
+    // Never made now instead: that is the unbounded nesting this exists to prevent.
+    size_t len = strlen(event);
+    if (_task_deferred == NULL) _task_deferred = calloc(1, sizeof(mta_deferred_list_t));
+    mta_deferred_list_t* list = _task_deferred;
+
+    if (list == NULL || list->count == MTA_DEFERRED_MAX || len >= MTA_DEFERRED_NAME_MAX) {
+        if (_task_dropped++ == 0 && list != NULL) {
+            strncpy(list->first_dropped, event, sizeof(list->first_dropped) - 1);
+        }
+        return true;
+    }
+
+    mta_deferred_t* entry = &list->entries[list->count++];
+    entry->fn = fn;
+    entry->arg = arg;
+    memcpy(entry->event, event, len + 1);
+    return true;
+}
+
+static void run_deferred(void);
+
+void mta_dispatch_begin(void) {
+    _task_depth++;
+}
+
+void mta_dispatch_end(void) {
+    if (_task_depth != 0) _task_depth--;
+    run_deferred();
+}
+
+/**
+ * Makes the calls kept by mta_defer_dispatch(), once the task's outermost handler has returned:
+ * one after another, at most MTA_DEFERRED_BUDGET of them, those kept meanwhile included (each
+ * call runs handlers, which may keep more). Each handler those calls run returns to depth 0 and
+ * calls this again: the flag makes that a no-op, so the calls never nest.
+ */
+static void run_deferred(void) {
+    if (_task_depth != 0 || _task_draining) return;
+    if (_task_deferred == NULL && _task_dropped == 0) return;
+
+    _task_draining = true;
+    int ran = 0;
+    mta_deferred_list_t* list;
+
+    while ((list = _task_deferred) != NULL && list->count != 0) {
+        if (ran == MTA_DEFERRED_BUDGET) {
+            if (_task_dropped == 0) memcpy(list->first_dropped, list->entries[0].event, MTA_DEFERRED_NAME_MAX);
+            _task_dropped += list->count;
+            list->count = 0;
+            break;
+        }
+
+        mta_deferred_t entry = list->entries[0];
+        list->count--;
+        memmove(&list->entries[0], &list->entries[1], list->count * sizeof(mta_deferred_t));
+        entry.fn(entry.event, entry.arg);
+        ran++;
+    }
+
+    if (_task_dropped != 0) {
+        list = _task_deferred;
+        MTA_LOGW(
+            TAG,
+            "events raised from plugin handlers: made %d, dropped %u (first '%s')",
+            ran,
+            (unsigned)_task_dropped,
+            list != NULL && list->first_dropped[0] != '\0' ? list->first_dropped : "?"
+        );
+        _task_dropped = 0;
+    }
+
+    free(_task_deferred);
+    _task_deferred = NULL;
+    _task_draining = false;
+}
+
 void mta_set_action_observer(mta_action_observer_t observer, void* user_data) {
     _action_observer = observer;
     _action_observer_data = user_data;
@@ -408,6 +510,7 @@ int mta_call_plugin_function_scope(
             scope.parent = caller_scope;
 
             int ret = 0;
+            _task_depth++;
 
             if (mta_bind_positional_args(
                     plugin, &scope, fn->params, fn->param_count, args, arg_count, NULL, fn_name
@@ -426,6 +529,8 @@ int mta_call_plugin_function_scope(
             mta_capture_result(plugin, &scope, result);
             mta_scope_free(&scope);
             mta_string_pool_truncate(&plugin->strings, plugin->base_string_count);
+            _task_depth--;
+            run_deferred();
             return ret;
         }
     }
@@ -1339,13 +1444,13 @@ static int invoke_event(
         pending_restore_strings(plugin, args, arg_count, queued_strings, queued_string_mask);
     }
 #else
-    (void)queued;
     (void)queued_strings;
     (void)queued_string_mask;
 #endif
 
     mta_event_def_t* evt = &plugin->events[index];
     int ret = 0;
+    _task_depth++;
 
     notify(plugin, MTA_ACTION_EVENT_ENTER, event, 0);
     mta_init_scope_from_local_vars(plugin, evt->locals, scope);
@@ -1379,6 +1484,7 @@ static int invoke_event(
     }
 
     mta_string_pool_truncate(&plugin->strings, plugin->base_string_count);
+    _task_depth--;
 
 #if MTA_HAS_RTOS
     if (plugin->lock != NULL) {
@@ -1388,6 +1494,9 @@ static int invoke_event(
 #endif
 
     notify(plugin, MTA_ACTION_EVENT_EXIT, event, ret);
+    // With no lock held: the outermost handler of this task (and its plugin's queued events)
+    // has returned. A queued one returns into drain_pending(), whose caller comes here after.
+    if (!queued) run_deferred();
     return ret;
 }
 

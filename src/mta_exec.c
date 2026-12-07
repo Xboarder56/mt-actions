@@ -784,9 +784,10 @@ static int call_plugin_function(
     return 0;
 }
 
-int mta_execute_action(mta_plugin_t* plugin, mta_action_t* action, mta_scope_t* scope) {
-    if (plugin == NULL || action == NULL) return -1;
-
+// Called only by mta_execute_action(), which counts the nesting; inlined into it, so that each
+// level of nesting stays one stack frame.
+static inline __attribute__((always_inline)) int
+execute_action(mta_plugin_t* plugin, mta_action_t* action, mta_scope_t* scope) {
     const char* fn_name = mta_string_get(&plugin->strings, action->function);
     if (fn_name == NULL) return -1;
 
@@ -910,6 +911,45 @@ int mta_execute_action(mta_plugin_t* plugin, mta_action_t* action, mta_scope_t* 
     }
 
     notify(plugin, MTA_ACTION_EXIT, fn_name, ret);
+    return ret;
+}
+
+/**
+ * Runs one action, one level deeper than the action that runs it (MTA_EXEC_DEPTH_MAX). The only
+ * way into execute_action(), so that none of its returns can leave the count wrong.
+ */
+int mta_execute_action(mta_plugin_t* plugin, mta_action_t* action, mta_scope_t* scope) {
+    if (plugin == NULL || action == NULL) return -1;
+
+    // Past the limit, nothing more runs until the outermost action returns. Failing the one
+    // action is not enough: a failed action in an if / while test only makes the test fail, and
+    // the plugin goes on, to call the function again (a function that calls itself twice would
+    // fail 2^MTA_EXEC_DEPTH_MAX times, each raising an error).
+    if (plugin->exec_aborted) return -1;
+
+    if (plugin->exec_depth >= MTA_EXEC_DEPTH_MAX) {
+        plugin->exec_aborted = true;
+        plugin->exec_aborted_at = action->function;
+        return -1;
+    }
+
+    plugin->exec_depth++;
+    int ret = execute_action(plugin, action, scope);
+    plugin->exec_depth--;
+
+    // Raised once, from the outermost action, where the stack has room for the error reporter.
+    if (plugin->exec_depth == 0 && plugin->exec_aborted) {
+        plugin->exec_aborted = false;
+        const char* name = mta_string_get(&plugin->strings, plugin->exec_aborted_at);
+        ret = mta_raise(
+            plugin,
+            MTA_RT_ERR_CYCLE_DETECTED,
+            "actions nested deeper than %d levels at '%s' (a function that calls itself?)",
+            MTA_EXEC_DEPTH_MAX,
+            name ? name : "?"
+        );
+    }
+
     return ret;
 }
 

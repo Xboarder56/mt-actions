@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int _fails = 0, _checks = 0;
@@ -975,12 +976,150 @@ static void test_too_many_args(void) {
     }
 }
 
+// ---- nesting limit (MTA_EXEC_DEPTH_MAX) ----------------------------------------------------
+
+static int _probes;
+
+static int h_probe(mta_plugin_t* p, mta_scope_t* s, mta_arg_t* a, uint8_t n) {
+    return mta_return_int(p, s, ++_probes);
+}
+
+static int count_of(const char* hay, const char* needle) {
+    int n = 0;
+    for (const char* c = hay; (c = strstr(c, needle)) != NULL; c++) n++;
+    return n;
+}
+
+/**
+ * Fires "tick" of a plugin that nests too deep. It must fail with one error, run nothing more
+ * of the plugin after the limit, and leave the plugin as it was: its next event runs.
+ */
+static void expect_too_deep(const char* what, const char* json, int max_probes) {
+    mta_plugin_t* p = load(json);
+    CHECK(p != NULL, "%s: loads", what);
+    if (p == NULL) return;
+    mta_scope_t* s = scope_for(p);
+    mta_result_t r;
+
+    for (int round = 0; round < 2; round++) {
+        _probes = 0;
+        reset_log();
+        int ret = fire(p, s, "tick", 0, &r);
+        CHECK(ret == -1, "%s: tick fails (%d)", what, ret);
+        CHECK(count_of(_log, "ERROR") == 1 && strstr(_log, "nested deeper than"),
+              "%s: one nesting error:\n%.600s", what, _log);
+        CHECK(_probes <= max_probes, "%s: %d probes ran, at most %d expected", what, _probes, max_probes);
+        CHECK(p->exec_depth == 0 && !p->exec_aborted, "%s: depth %u, aborted %d after the event", what,
+              p->exec_depth, p->exec_aborted);
+        _probes = 0;
+        CHECK(fire(p, s, "ok", 0, &r) == 0 && _probes == 1, "%s: the next event runs", what);
+    }
+
+    mta_scope_destroy(s);
+    mta_plugin_free(p);
+    free(p);
+}
+
+static void test_self_recursion(void) {
+    // Stops by itself after 200 calls, so without the limit it fails a check, not the stack.
+    expect_too_deep("self, bounded",
+        "{\"name\":\"rec\",\"functions\":{\"f\":[{\"probe\":[],\"to\":\"$c\"},"
+        "{\"if\":{\"lt\":[\"$c\",200],\"then\":[{\"f\":[]}]}}]},"
+        "\"events\":{\"tick\":[{\"f\":[]}],\"ok\":[{\"probe\":[]}]}}", MTA_EXEC_DEPTH_MAX / 2);
+    expect_too_deep("self",
+        "{\"name\":\"rec\",\"functions\":{\"f\":[{\"f\":[]}]},"
+        "\"events\":{\"tick\":[{\"f\":[]}],\"ok\":[{\"probe\":[]}]}}", 0);
+}
+
+static void test_mutual_recursion(void) {
+    expect_too_deep("mutual, bounded",
+        "{\"name\":\"rec\",\"functions\":{\"f\":[{\"probe\":[],\"to\":\"$c\"},"
+        "{\"if\":{\"lt\":[\"$c\",200],\"then\":[{\"g\":[]}]}}],\"g\":[{\"@f\":[]}]},"
+        "\"events\":{\"tick\":[{\"f\":[]}],\"ok\":[{\"probe\":[]}]}}", MTA_EXEC_DEPTH_MAX / 2);
+    expect_too_deep("mutual",
+        "{\"name\":\"rec\",\"functions\":{\"f\":[{\"g\":[]}],\"g\":[{\"f\":[]}]},"
+        "\"events\":{\"tick\":[{\"f\":[]}],\"ok\":[{\"probe\":[]}]}}", 0);
+}
+
+// A failed action in an if test only fails the test: without the abort, each level would try
+// all three calls, 3^MTA_EXEC_DEPTH_MAX of them, each raising an error.
+static void test_recursion_in_tests(void) {
+    expect_too_deep("in if tests",
+        "{\"name\":\"rec\",\"functions\":{\"f\":[{\"probe\":[]},"
+        "{\"if\":{\"any\":[{\"f\":[]},{\"f\":[]},{\"f\":[]}],\"else\":[{\"probe\":[]}]}}]},"
+        "\"events\":{\"tick\":[{\"f\":[]}],\"ok\":[{\"probe\":[]}]}}", MTA_EXEC_DEPTH_MAX);
+    expect_too_deep("in while tests",
+        "{\"name\":\"rec\",\"functions\":{\"f\":[{\"while\":{\"none\":[{\"f\":[]}],\"then\":[{\"probe\":[]}]}},"
+        "{\"f\":[]}]},"
+        "\"events\":{\"tick\":[{\"f\":[]}],\"ok\":[{\"probe\":[]}]}}", 0);
+}
+
+/** A chain of `n` plugin functions, the last of which calls probe. */
+static char* chain(int n) {
+    size_t size = 128 + n * 32, used = 0;
+    char* json = malloc(size);
+    if (json == NULL) abort();
+    used += snprintf(json, size, "{\"name\":\"chain\",\"functions\":{");
+    for (int i = 1; i < n; i++) used += snprintf(json + used, size - used, "\"f%d\":[{\"f%d\":[]}],", i, i + 1);
+    snprintf(json + used, size - used,
+             "\"f%d\":[{\"probe\":[]}]},\"events\":{\"tick\":[{\"f1\":[]}],\"ok\":[{\"probe\":[]}]}}", n);
+    return json;
+}
+
+// The limit counts levels exactly: tick's call of f1 is level 1, probe in fN level N + 1.
+static void test_depth_limit_exact(void) {
+    char* json = chain(MTA_EXEC_DEPTH_MAX - 1);
+    mta_plugin_t* p = load(json);
+    free(json);
+    mta_scope_t* s = scope_for(p);
+    mta_result_t r;
+    _probes = 0;
+    reset_log();
+    CHECK(fire(p, s, "tick", 0, &r) == 0 && _probes == 1 && !strstr(_log, "ERROR"),
+          "%d levels run:\n%.400s", MTA_EXEC_DEPTH_MAX, _log);
+    mta_scope_destroy(s);
+    mta_plugin_free(p);
+    free(p);
+
+    json = chain(MTA_EXEC_DEPTH_MAX);
+    expect_too_deep("one level more", json, 0);
+    free(json);
+}
+
+/**
+ * Runs `test` in a child process, so that a stack overflow (the runtime without its limits) is
+ * one failed check, not the end of the run.
+ */
+static void in_child(const char* name, void (*test)(void)) {
+    printf("%s\n", name);
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        _fails = 0;
+        test();
+        fflush(stdout);
+        _exit(_fails ? 1 : 0);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    _checks++;
+    if (WIFSIGNALED(status)) {
+        _fails++;
+        printf("  FAIL %s: killed by signal %d\n", name, WTERMSIG(status));
+    } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        _fails++;
+        printf("  FAIL %s: exit status %d\n", name, WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s <lovense plugin.json>\n", argv[0]);
         return 2;
     }
 
+    // A test that kills its process (in_child) leaves the lines it printed.
+    setvbuf(stdout, NULL, _IOLBF, 0);
     mta_init_builtins();
     mta_register_system_function("notify", h_notify, "ui:notify");
     mta_register_system_function("lock_controls", h_lock, "ui:lock");
@@ -996,6 +1135,7 @@ int main(int argc, char** argv) {
     mta_register_system_function("who", h_who, NULL);
     mta_register_system_function("ble_write", h_ble_write, "ble:write");
     mta_register_system_function("log", h_log, NULL);
+    mta_register_system_function("probe", h_probe, NULL);
     mta_register_event("arousal_change", "arousal:read");
     mta_register_event("connect", NULL);
     mta_set_action_observer(observer, NULL);
@@ -1011,6 +1151,10 @@ int main(int argc, char** argv) {
     test_instance_lifetime();
     test_free_drops_queued_pins();
     test_too_many_args();
+    in_child("nesting limit: exact", test_depth_limit_exact);
+    in_child("nesting limit: self recursion", test_self_recursion);
+    in_child("nesting limit: mutual recursion", test_mutual_recursion);
+    in_child("nesting limit: recursion in tests", test_recursion_in_tests);
 
     printf("%d/%d checks passed\n", _checks - _fails, _checks);
     return _fails ? 1 : 0;

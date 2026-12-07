@@ -18,6 +18,16 @@ differences from Maus-Tec's runtime.
   failing; ASan/UBSan) and runs in CI. Used by the EOM3000 community firmware 2.1.1 for plugins
   installed over the network.
 
+### Fixed
+- A plugin function that called itself, directly or through others, nested until the task's
+  stack overflowed (on the device: a panic, with the motor possibly running). Actions now nest at
+  most `MTA_EXEC_DEPTH_MAX` (10) levels per plugin, counting every action, if / while / unless
+  block and function call: the depth limits the stack used (208 bytes a level on the ESP32), which
+  a limit on calls alone would not, as one function body can nest about seven levels by itself.
+  Past the limit nothing more of the plugin runs until its outermost action returns; then one
+  `cycle-detected` error is raised and the handler fails. The deepest known plugin, smart-lock
+  0.2.0, nests 7 levels. The firmware may set its own limit with `-DMTA_EXEC_DEPTH_MAX=n`.
+
 ## [v1.3.3-xb.1] - 2026-12-04
 
 First release of this fork's own changes. Plugins behave as with Maus-Tec's runtime (CI diffs

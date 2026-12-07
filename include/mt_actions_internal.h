@@ -40,6 +40,23 @@ extern "C" {
 #define MTA_PENDING_EVENT_ARGS_MAX 4
 #define MTA_PENDING_EVENT_NAME_MAX 32
 
+/**
+ * Deepest nesting of actions on one task, per plugin: each running action is one level, and an
+ * if / while / unless block's tests and branches, and a called plugin function's body, run one
+ * level below the action. A plugin function calling itself (or two calling each other) would
+ * otherwise nest until the task's stack overflows. Past the limit nothing more of the plugin
+ * runs until its outermost action returns, and then a runtime error is raised.
+ *
+ * Every level is one frame of mta_execute_action(): 208 bytes on the ESP32 (-fstack-usage, the
+ * condition and function-call code inlined into it). The smallest stack that runs plugin
+ * actions is the firmware's 4 KB plugin task (ble_driver plugins); about 450 bytes of it are in
+ * use when a handler starts. 10 levels take 2080 bytes, leaving some 1.5 KB for the deepest host
+ * function. The deepest known plugin (smart-lock 0.2.0) nests 7 levels.
+ */
+#ifndef MTA_EXEC_DEPTH_MAX
+#define MTA_EXEC_DEPTH_MAX 10
+#endif
+
 /** Maximum hops when following "$a" -> "$b" -> ... variable references. */
 #define MTA_VAR_REF_MAX_HOPS 16
 
@@ -312,6 +329,13 @@ struct mta_plugin {
     mta_config_schema_t* config_schema;
     const char* display_name_str; // text of display_name, set at load (see mta_match_t)
     mta_arena_t arena;            // what the loader allocated (unused if MTA_LOAD_ARENA is 0)
+    // Actions running now, nested (MTA_EXEC_DEPTH_MAX). Only the task that holds the plugin lock
+    // runs actions, so only it touches these.
+    uint8_t exec_depth;
+    // Set when the nesting went past MTA_EXEC_DEPTH_MAX: every action fails at once until the
+    // outermost one returns, which raises the error for the function named by exec_aborted_at.
+    bool exec_aborted;
+    uint16_t exec_aborted_at;
 };
 
 struct mta_scope {
